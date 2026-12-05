@@ -13,6 +13,7 @@
 
 #include "daemon.hpp"
 #include "logging.hpp"
+#include "main.hpp"
 #include "monitor.hpp"
 #include "utils.hpp"
 

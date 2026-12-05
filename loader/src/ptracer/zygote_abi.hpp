@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-#include "main.hpp"
+#include "control_protocol.hpp"
 #include "types.hpp"
 
 class AppMonitor;
