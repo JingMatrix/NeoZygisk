@@ -5,12 +5,22 @@
 
 void init_monitor();
 
-/// Attaches to one process, maps the injector into it and calls its entry point. The hooked
-/// flag reports whether the injector installed hooks; the library stays mapped either way.
-bool trace_target(int pid, TraceMode mode, bool *hooked = nullptr);
+/// Attaches to one process, maps the selected payload into it and calls its entry point.
+/// The hooked flag reports whether the injector installed hooks; a mapped-only result
+/// may leave the library mapped even though hooks were not installed.
+/// Deferred is set only before injection, with no mapping or register changes
+/// left behind and no remaining ptrace attachment.
+bool trace_target(int pid, TraceMode mode, bool *hooked = nullptr, bool require_idle = false,
+                  bool *deferred = nullptr);
 
 /// The exit status of `tracer trace`, which is how the monitor learns what it achieved.
-enum TraceExit { TRACE_HOOKED = 0, TRACE_FAILED = 1, TRACE_MAPPED_ONLY = 2 };
+enum TraceExit {
+    TRACE_HOOKED = 0,
+    TRACE_FAILED = 1,
+    TRACE_MAPPED_ONLY = 2,
+    TRACE_ROLLBACK_FAILED = 3,
+    TRACE_DEFERRED = 4
+};
 
 /// Reports whether a monitor is currently bound to the control socket. The socket file
 /// outlives whoever bound it, so its presence proves nothing; connecting to it does.

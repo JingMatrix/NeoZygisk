@@ -1,35 +1,55 @@
 #include "utils.hpp"
 
-#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
-#include <libgen.h>
-#include <limits.h>
 #include <link.h>
 #include <sched.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <array>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ios>
-#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
-#include "daemon.hpp"
 #include "logging.hpp"
+
+bool is_poll_syscall(long number) {
+    switch (number) {
+#ifdef SYS_poll
+    case SYS_poll:
+#endif
+#ifdef SYS_ppoll
+    case SYS_ppoll:
+#endif
+#ifdef SYS_ppoll_time64
+    case SYS_ppoll_time64:
+#endif
+#ifdef SYS_epoll_wait
+    case SYS_epoll_wait:
+#endif
+#ifdef SYS_epoll_pwait
+    case SYS_epoll_pwait:
+#endif
+#ifdef SYS_epoll_pwait2
+    case SYS_epoll_pwait2:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
 
 /**
  * @brief Writes data to another process's memory using process_vm_writev.

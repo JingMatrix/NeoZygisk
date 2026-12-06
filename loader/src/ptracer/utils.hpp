@@ -55,6 +55,7 @@ int fork_dont_care();
 void wait_for_trace(int pid, int *status, int flags);
 
 std::string parse_status(int status);
+bool is_poll_syscall(long number);
 
 #define WPTEVENT(x) (x >> 16)
 

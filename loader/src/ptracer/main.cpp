@@ -15,6 +15,7 @@
 #include <string_view>
 
 #include "daemon.hpp"  // For GetTmpPath
+#include "init_agent_patch.hpp"
 #include "logging.hpp"
 #include "monitor.hpp"
 #include "stage.hpp"
@@ -54,7 +55,9 @@ bool monitor_is_running() {
 void init_monitor() {
     LOGI("monitor starting, NeoZygisk %s", ZKSU_VERSION);
 
-    // Two monitors would both seize init and race over the socket and status file.
+    // Two monitors would race over init, the socket and the status file.
+    // A ready monitor already owns the control socket; concurrent bootstrap
+    // attempts are serialized by the monitor's persistent ownership lock.
     // Checked before prepare_environment(), so a redundant one rewrites nothing.
     if (monitor_is_running()) {
         LOGI("another monitor already owns the control socket, exiting");
@@ -147,7 +150,7 @@ RearmResult send_rearm_command(bool ignore_disable) {
         uint8_t answer = 0;
         auto nread = recv(sockfd, &answer, sizeof(answer), 0);
         if (nread == static_cast<ssize_t>(sizeof(answer)) &&
-            answer <= static_cast<uint8_t>(RearmResult::NeedsRestart)) {
+            answer <= static_cast<uint8_t>(RearmResult::Deferred)) {
             result = static_cast<RearmResult>(answer);
         } else if (nread == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             fprintf(stderr, "error: the monitor took the rearm but did not answer in %ds\n",
@@ -234,7 +237,7 @@ static void print_usage(const char *tool_name) {
             "                               module's shell entry points forwards to:\n"
             "                               post-fs-data, service, hotinstall, late-load\n"
             "  status                       print what the monitor and the daemon report\n"
-            "  monitor                      trace init and inject every zygote it forks\n"
+            "  monitor                      install init hooks and monitor zygote events\n"
             "  ctl <start|stop|exit|rearm>  send one command to the running monitor, where\n"
             "                               rearm also takes -i\n"
             "  trace <pid> [<mode>]         inject one running process, where mode is\n"
@@ -278,6 +281,7 @@ static int handle_trace(int argc, char **argv) {
     printf("preparing to trace pid %d\n", pid);
 
     TraceMode mode = TraceMode::UNKNOWN;
+    bool require_idle = false;
 
     if (argc >= 4) {
         const auto flag = std::string_view(argv[3]);
@@ -285,8 +289,13 @@ static int handle_trace(int argc, char **argv) {
             mode = TraceMode::SPAWN;
         } else if (flag == "--standalone"sv) {
             mode = TraceMode::STANDALONE;
+        } else if (flag == "--recover"sv) {
+            mode = TraceMode::STANDALONE;
+            require_idle = true;
         } else if (flag == "--system_server"sv) {
             mode = TraceMode::SYSTEM_SERVER;
+        } else if (flag == "--init-agent"sv) {
+            mode = TraceMode::INIT_AGENT;
         } else {
             fprintf(stderr, "error: unknown flag: '%s'\n", argv[3]);
             print_usage(argv[0]);
@@ -309,21 +318,31 @@ static int handle_trace(int argc, char **argv) {
     } else if (mode == TraceMode::SYSTEM_SERVER) {
         target = "system_server";
         printf("injecting into system_server\n");
+    } else if (mode == TraceMode::INIT_AGENT) {
+        target = "init agent";
+        printf("injecting init lifecycle agent into pid %d\n", pid);
     }
 
     // The tracee can reach PingHeartbeat() before the monitor's zygiskd has bound its
     // socket. Connect(5)'s four one-second retries outlast a fork+exec of it, and they run
     // inside the ptrace-stopped tracee, so losing that race costs only a stall.
     bool hooked = false;
-    if (!trace_target(pid, mode, &hooked)) {
+    bool deferred = false;
+    if (!trace_target(pid, mode, &hooked, require_idle, &deferred)) {
+        if (deferred) {
+            g_traced_pid = 0;
+            fprintf(stderr, "recovery deferred for pid %d: target is no longer idle\n", pid);
+            return TRACE_DEFERRED;
+        }
         // Resume the target uninjected rather than killing it, in every mode: a SPAWN
         // target is parked in SIGSTOP and hangs the boot unless released, and killing it
         // feeds a zygote restart loop, which RescueParty answers with the wipe-data
         // prompt. The kill() covers a failure that came before the attach.
         fprintf(stderr, "error: failed to trace %s, resuming process %d uninjected\n", target, pid);
-        ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
-        kill(pid, SIGCONT);
-        return TRACE_FAILED;
+        ptrace(PTRACE_DETACH, pid, 0, require_idle ? 0 : SIGCONT);
+        if (!require_idle) kill(pid, SIGCONT);
+        return mode == TraceMode::INIT_AGENT && init_agent_rollback_failed() ? TRACE_ROLLBACK_FAILED
+                                                                             : TRACE_FAILED;
     }
 
     // Success, reset the global PID so we don't accidentally send signals on exit
@@ -331,9 +350,7 @@ static int handle_trace(int argc, char **argv) {
     if (!hooked) {
         // We neither unload the library we mapped nor inject over it, so this is not a
         // failure to retry: whoever asked for the injection has to restart the target.
-        fprintf(stderr,
-                "error: pid %d took the library but no daemon answered its heartbeat, so it "
-                "carries no hooks\n",
+        fprintf(stderr, "error: pid %d mapped the payload but did not confirm hook installation\n",
                 pid);
         return TRACE_MAPPED_ONLY;
     }

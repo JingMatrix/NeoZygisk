@@ -311,3 +311,32 @@ std::vector<pid_t> find_zygotes() {
         if (get_ppid(pid) == 1 && has_zygote_cmdline(pid)) found.push_back(pid);
     return found;
 }
+
+bool is_zygote_idle(pid_t pid) {
+    if (get_ppid(pid) != 1 || !has_zygote_cmdline(pid) || get_tracer_pid(pid) != 0 ||
+        !has_library_mapped(pid, "/libart.so"))
+        return false;
+    char wait[80]{};
+    const auto path = "/proc/" + std::to_string(pid) + "/wchan";
+    FILE *file = fopen(path.c_str(), "re");
+    if (!file) return false;
+    const bool read = fgets(wait, sizeof(wait), file) != nullptr;
+    fclose(file);
+    if (!read) return false;
+    wait[strcspn(wait, "\n")] = '\0';
+    const bool poll = strcmp(wait, "do_sys_poll") == 0 || strcmp(wait, "do_poll") == 0 ||
+                      strcmp(wait, "ep_poll") == 0 || strcmp(wait, "do_epoll_wait") == 0;
+    if (!poll) return false;
+    bool server_exists = false;
+    for (const char *exe : {"/system/bin/app_process64", "/system/bin/app_process32"}) {
+        for (auto server : find_processes_by_exe(exe)) {
+            if (get_comm(server) != "system_server") continue;
+            const pid_t parent = get_ppid(server);
+            if (parent == pid ||
+                (parent > 1 && get_ppid(parent) == 1 && has_zygote_cmdline(parent) &&
+                 get_program(parent) != get_program(pid)))
+                server_exists = true;
+        }
+    }
+    return server_exists;
+}

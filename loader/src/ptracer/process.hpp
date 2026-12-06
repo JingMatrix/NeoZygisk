@@ -60,9 +60,8 @@ std::vector<pid_t> find_processes_by_exe(std::string_view exe);
 char get_process_state(pid_t pid);
 
 /// Reads the pid tracing this process from /proc/<pid>/status: its pid, 0 when untraced, or
-/// -1 when unreadable. Only one process may trace init, which makes this the answer to "is a
-/// monitor still attached": its socket closes before it dies, so a replacement waits out the
-/// attachment.
+/// -1 when unreadable. Only one process may trace init. A replacement waits for the old
+/// attachment to end as well as for the ownership lock; a closed socket alone is not enough.
 pid_t get_tracer_pid(pid_t pid);
 
 /// Tests whether argv says this is a zygote, in either of the two shapes it has. The
@@ -78,8 +77,11 @@ std::vector<pid_t> find_zygotes();
 /// Tests whether a process already has a library whose path contains this suffix mapped.
 /// How the rearm path tells a bare process from an injected one, read from the tracee
 /// itself rather than from monitor state a previous instance would not have shared. It says
-/// nothing about hooks: only the daemon's heartbeat does.
+/// nothing about hooks: successful injector completion is needed to confirm them.
 bool has_library_mapped(pid_t pid, std::string_view suffix);
+
+// Sampling gate only. The recovery tracer also verifies the stopped syscall.
+bool is_zygote_idle(pid_t pid);
 
 /// The module directory, resolved once from /proc/self/exe. Every path the monitor and the
 /// tracer need is built from this, not from the working directory, which a reinstall

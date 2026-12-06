@@ -2,7 +2,10 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 
+#include <chrono>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -11,9 +14,10 @@
 #include "event_loop.hpp"
 #include "types.hpp"
 #include "zygote_abi.hpp"
+#include "zygote_recovery.hpp"
 
 // Helper to check ptrace status.
-static inline bool stopped_with(int status, int sig, int event) {
+inline bool stopped_with(int status, int sig, int event) {
     return WIFSTOPPED(status) && (status >> 8 == (sig | (event << 8)));
 }
 
@@ -43,7 +47,7 @@ static inline bool stopped_with(int status, int sig, int event) {
  *  |                                                                                       |
  *  |  +---------------------------------------------------------------------------------+  |
  *  |  | AppMonitor Class                                                                |  |
- *  |  |                                                                                 |  |
+ *  |  | Additional handlers: InitEventHandler, InitEventSweepHandler                    |  |
  *  |  |  +--------------------------+        +--------------------------------------+   |  |
  *  |  |  |        EventLoop         | <------|       Registers self with loop       |   |  |
  *  |  |  |--------------------------|        +--------------------------------------+   |  |
@@ -65,10 +69,10 @@ static inline bool stopped_with(int status, int sig, int event) {
  *  |                                        |                                              |
  *  |                                        | delegates ABI-specific logic to...           |
  *  |                                        V                                              |
- *  |                             +------------------------+                                |
- *  |                             |   ZygoteAbiManagers    |                                |
- *  |                             |   (zygote64_, etc.)    |                                |
- *  |                             +------------------------+                                |
+ *  |                             +------------------------+    +------------------+        |
+ *  |                             |   ZygoteAbiManager     |    |  ZygoteRecovery  |        |
+ *  |                             |       (zygote_)        |    |                  |        |
+ *  |                             +------------------------+    +------------------+        |
  *  |                                                                                       |
  *  +---------------------------------------------------------------------------------------+
  *                ^                           ^                              ^
@@ -77,6 +81,8 @@ static inline bool stopped_with(int status, int sig, int event) {
  *          | User/CLI  |               |   Zygote  |                 | File System  |
  *          | (ctl cmd) |               |(fork/exec)|                 | (module.prop)|
  *          +-----------+               +-----------+                 +--------------+
+ *
+ * The diagram shows the ptrace fallback; the resident agent reports through InitEventHandler.
  *
  * @section Component Roles
  *
@@ -93,16 +99,25 @@ static inline bool stopped_with(int status, int sig, int event) {
  *     commands, parse the raw data, and translate them into clear, high-level calls to the
  *     AppMonitor's public interface (e.g., `monitor_.request_exit()`).
  *
- * 4.  **SigChldHandler** (Private Nested Class): The core of the monitoring logic. It owns the
- *     `signalfd` for `SIGCHLD` and is responsible for the entire `ptrace` lifecycle. It catches
- *     events like new process creation and `execve` calls. Like the SocketHandler, it translates
- *     these low-level system events into high-level calls and delegates ABI-specific logic to
- *     the appropriate manager.
+ * 4.  **SigChldHandler** (Private Nested Class): Owns `signalfd`, traces child processes
+ *     (including the ptrace fallback), and handles injector completion events.
  *
  * 5.  **ZygoteAbiManager**: A helper class that encapsulates all the state (`Status`, counters) and
  *     behavior (daemon creation, crash-loop detection) for a single architecture (64-bit or
  *     32-bit). This prevents code duplication and cleanly separates the logic for managing each
  *     Zygote type.
+ *
+ * 6.  **InitEventHandler** (Private Nested Class): Receives authenticated init lifecycle
+ *     notifications over its socket.
+ *
+ * 7.  **InitEventSweepHandler** (Private Nested Class): Owns the timer for candidate expiry
+ *     and bounded recovery checks.
+ *
+ * 8.  **ZygoteRecovery**: Tracks observation and retry windows without owning injectors
+ *     or daemon confirmations.
+ *
+ * The ownership lock outlives the event handlers; readiness and shutdown belong to
+ * AppMonitor, not to EventLoop.
  */
 
 class AppMonitor {
@@ -110,6 +125,7 @@ public:
     static constexpr char SOCKET_NAME[] = "init_monitor";
 
     AppMonitor();
+    ~AppMonitor();
 
     // Public Lifecycle Methods
     bool prepare_environment();
@@ -120,15 +136,13 @@ public:
     void request_start();
     void request_stop(std::string reason);
     void request_exit();
-
-    /// Refreshes the module snapshot and attaches to whatever is up and not yet hooked.
     /// The result is what the caller over the control socket is answered with.
+    /// Attaches to whatever is up and not yet hooked, refreshing the module snapshot when safe.
     RearmResult request_rearm(bool ignore_disable);
-    void notify_init_detached();
 
-    // Public Accessors for owned components
-    ZygoteAbiManager &get_abi_manager();
-    TracingState get_tracing_state() const;
+    // Used during a bounded synchronous attach to keep pre-exec IPC responsive.
+    void drain_init_events();
+    void reap_finished_injectors();
 
 private:
     class SocketHandler : public EventHandler {
@@ -136,23 +150,27 @@ private:
         explicit SocketHandler(AppMonitor &monitor) : monitor_(monitor) {}
         bool Init();
         int GetFd() override;
-        void HandleEvent(EventLoop &loop, uint32_t) override;
+        void HandleEvent(EventLoop &, uint32_t) override;
         ~SocketHandler() override;
 
     private:
         /// Sends a rearm verdict back to the sender of the command, when it bound an
         /// address to receive one on.
-        void answer(const struct sockaddr_un &peer, socklen_t peerlen, RearmResult result);
-
+        void answer(const sockaddr_un &peer, socklen_t peerlen, RearmResult result);
         AppMonitor &monitor_;
         std::vector<uint8_t> buf_;
         int sock_fd_ = -1;
     };
 
+    // Sole owner of injector-child routing, whether waitpid is driven by
+    // SIGCHLD or by rearm's nonblocking completion check.
     class SigChldHandler : public EventHandler {
     public:
         explicit SigChldHandler(AppMonitor &monitor) : monitor_(monitor) {}
         bool Init();
+        bool adopt_exec_child(pid_t pid);
+        void SweepCandidates();
+        void ReapFinishedInjectors();
         int GetFd() override;
         void HandleEvent(EventLoop &, uint32_t) override;
         ~SigChldHandler() override;
@@ -162,8 +180,9 @@ private:
         void handleParentEvent(int pid, int &status);
         void handleNewProcess(int pid);
         void handleTracedProcess(int pid, int &status);
-
-        // returns true if process was promoted/injected, false if it should be detached
+        bool handleLateExec(int pid, int &status);
+        // returns true if the process was promoted or handled by the hand-off path,
+        // false if the caller should detach it
         bool handleExecEvent(int pid, int &status);
 
         AppMonitor &monitor_;
@@ -171,24 +190,77 @@ private:
         int status_ = 0;
         std::set<pid_t> process_;
         std::set<pid_t> stub_processes_;
+        std::map<pid_t, std::chrono::steady_clock::time_point> deadlines_;
+        std::set<pid_t> detaching_;
+        std::map<pid_t, pid_t> injectors_;
     };
 
-    void set_tracing_state(TracingState state);
+    // Credential-authenticated IPC from the resident init payload.
+    class InitEventHandler : public EventHandler {
+    public:
+        explicit InitEventHandler(AppMonitor &monitor) : monitor_(monitor) {}
+        bool Init();
+        void Close();
+        int GetFd() override;
+        void HandleEvent(EventLoop &, uint32_t) override;
+        ~InitEventHandler();
+
+    private:
+        AppMonitor &monitor_;
+        int sock_fd_ = -1;
+        bool owns_socket_ = false;
+        std::string socket_path_;
+    };
+
+    class InitEventSweepHandler : public EventHandler {
+    public:
+        explicit InitEventSweepHandler(AppMonitor &monitor) : monitor_(monitor) {}
+        bool Init();
+        int GetFd() override;
+        void HandleEvent(EventLoop &, uint32_t) override;
+        ~InitEventSweepHandler() override;
+
+    private:
+        AppMonitor &monitor_;
+        int timer_fd_ = -1;
+    };
+
+    bool acquire_lock();
+    bool publish_ready();
+    void finish_bootstrap(int status);
+    bool load_status_metadata();
+    bool enter_ptrace_fallback(std::string reason, bool attempted_agent);
+    void schedule_recovery();
+    void sweep_recovery();
     void write_abi_status_section(std::string &status_text, std::string &daemon_detail,
                                   const Status &daemon_status);
+
+    struct MonitorLock {
+        int fd = -1;
+        ~MonitorLock();
+    };
+    // First declared, last released: holds ownership through handler teardown.
+    MonitorLock ownership_;
 
     // Owned Components (Declaration order must match initializer list)
     EventLoop event_loop_;
     SocketHandler socket_handler_;
     SigChldHandler ptrace_handler_;
+    InitEventHandler init_event_handler_;
+    InitEventSweepHandler init_event_sweep_handler_;
     ZygoteAbiManager zygote_;
+    ZygoteRecovery recovery_;
 
     // Private State
     TracingState tracing_state_;
+    enum class InitBackend { Bootstrapping, Agent, Ptrace };
+    InitBackend init_backend_ = InitBackend::Bootstrapping;
+    bool ptrace_fallback_ = false;
+    pid_t init_injector_ = -1;
     std::string monitor_stop_reason_;
-    std::string prop_path_;
     // The status readout, in the order it is rendered: the module's own metadata, then
     // the live state, then whatever the daemon reports, then the closing description.
+    std::string prop_path_;
     std::string metadata_section_;
     std::string description_;
 };

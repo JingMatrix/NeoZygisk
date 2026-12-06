@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+// Values and layouts are shared with the daemon and command-line clients.
 enum Command {
     START = 1,
     STOP = 2,
@@ -12,7 +13,7 @@ enum Command {
     DAEMON_SET_ERROR_INFO = 6,
     SYSTEM_SERVER_STARTED = 7,
     // The single late-start entry point, from the service stage, a late load or a root
-    // shell: refresh the module snapshot and attach whatever is up and not yet hooked.
+    // shell: attach whatever is up and not yet hooked, refreshing the snapshot when safe.
     REARM = 8
 };
 
@@ -23,6 +24,7 @@ struct [[gnu::packed]] CtlMessage {
     int length;
     char data[0];
 };
+static_assert(sizeof(CtlMessage) == 8);
 
 /// The name a command is logged under. Values off the socket may be none of them.
 inline const char *name_of(Command cmd) {
@@ -52,17 +54,20 @@ inline const char *name_of(Command cmd) {
 /// part of that protocol.
 enum class RearmResult : uint8_t {
     Failed = 0,
-    /// Nothing is up yet. The monitor is seized on init and will catch zygote at exec.
-    NoZygote,
-    /// This rearm injected a bare zygote, and the daemon answered its heartbeat.
-    Injected,
-    /// Every zygote already carried hooks this monitor's daemon confirmed.
-    AlreadyHooked,
-    /// An injection the monitor started at exec is still running, and finishes on its own.
-    Injecting,
-    /// A zygote carries our library with no hooks, which we answer with a restart rather
-    /// than injecting over a mapping that is already there.
-    NeedsRestart,
+    /// No Zygote of this ABI is up yet. The monitor will handle subsequent lifecycle events.
+    NoZygote = 1,
+    /// This rearm injected a bare zygote and the injector reported successful hooks.
+    Injected = 2,
+    /// No additional injection was performed, and either a Zygote already carried confirmed
+    /// hooks or no injection was in progress. This is not proof that every target is hooked.
+    AlreadyHooked = 3,
+    /// An injection is still running; this rearm has not confirmed its completion.
+    Injecting = 4,
+    /// A process may carry our library without confirmed hooks, or otherwise need a restart.
+    /// Do not inject over a mapping that is already there.
+    NeedsRestart = 5,
+    /// Recovery was deferred for a target: retry after observing it idle again.
+    Deferred = 6,
 };
 
 inline const char *name_of(RearmResult result) {
@@ -77,6 +82,8 @@ inline const char *name_of(RearmResult result) {
         return "injecting";
     case RearmResult::NeedsRestart:
         return "needs restart";
+    case RearmResult::Deferred:
+        return "deferred";
     default:
         return "failed";
     }

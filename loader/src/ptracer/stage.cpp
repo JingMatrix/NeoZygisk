@@ -601,6 +601,9 @@ int arm_running_system(const StageOptions &options) {
     case RearmResult::Injecting:
         SAY("the monitor is injecting the zygote it caught on init, nothing to add");
         return EXIT_SUCCESS;
+    case RearmResult::Deferred:
+        SAY("zygote recovery deferred until the target is idle");
+        return EXIT_SUCCESS;
     case RearmResult::NoZygote:
         return EXIT_SUCCESS;
     case RearmResult::NeedsRestart:

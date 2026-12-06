@@ -60,3 +60,10 @@ bool EventLoop::RegisterHandler(EventHandler &handler, uint32_t events) {
     }
     return true;
 }
+
+bool EventLoop::UnregisterHandler(EventHandler &handler) {
+    if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, handler.GetFd(), nullptr) == 0 || errno == ENOENT)
+        return true;
+    PLOGE("remove event handler");
+    return false;
+}
