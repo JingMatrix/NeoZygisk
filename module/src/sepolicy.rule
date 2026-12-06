@@ -36,3 +36,8 @@ allow system_server su memfd_file {getattr read write map execute}
 
 # The injected library's JIT cache is labelled after its creator: system_server_tmpfs here.
 allow system_server system_server_tmpfs file {getattr read write map execute}
+
+# PID 1's resident payload sends lifecycle datagrams to the monitor. The type
+# is module-owned, so this remains valid under Magisk, APatch, and KernelSU.
+allow init zygisk_file unix_dgram_socket sendto
+allow init zygisk_file sock_file write

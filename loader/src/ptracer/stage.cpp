@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -17,6 +18,7 @@
 #include <string_view>
 
 #include "daemon.hpp"
+#include "init_agent_protocol.hpp"
 #include "logging.hpp"
 #include "main.hpp"
 #include "utils.hpp"
@@ -414,7 +416,29 @@ bool stage_work_directory() {
 
     const std::string &module = get_module_dir();
     bool ok = install_lib(module + "/lib64/libzygisk.so", work + "/lib64/libzygisk.so");
-    return install_lib(module + "/lib/libzygisk.so", work + "/lib/libzygisk.so") && ok;
+    ok = install_lib(module + "/lib/libzygisk.so", work + "/lib/libzygisk.so") && ok;
+    // Keep the resident agent's inode stable across monitor restarts. Replacing
+    // it would let dlopen map a second copy and patch existing trampolines.
+    // Agent upgrades take effect at the next boot, when PID 1 has no old copy.
+    if (has_library_mapped(1, "libinit_agent.so")) return ok;
+    for (const char *directory : {"/lib64/", "/lib/"}) {
+        const std::string agent = std::string(directory) + "libinit_agent.so";
+        const std::string legacy_helper = std::string(directory) + "libinit_agent_helper.so";
+        // Drop a previously staged split helper even when this module has the
+        // new single-library agent. Never replace a mapped agent's inode.
+        if (unlink((work + legacy_helper).c_str()) == -1 && errno != ENOENT) {
+            PLOGE("remove obsolete init helper %s", legacy_helper.c_str());
+            return false;
+        }
+        if (exists(module + agent) && install_lib(module + agent, work + agent)) continue;
+        // Optional payload: an unavailable agent selects ptrace. Remove any
+        // older staged copy instead of bootstrapping the wrong ABI.
+        if (unlink((work + agent).c_str()) == -1 && errno != ENOENT) {
+            PLOGE("remove unavailable init payload %s", agent.c_str());
+            return false;
+        }
+    }
+    return ok;
 }
 
 // --- Actions ------------------------------------------------------------------------------
@@ -473,30 +497,39 @@ bool start_monitor() {
     return true;
 }
 
-/// Only one process may trace init, and the old monitor's attachment outlives its control
-/// socket, so wait for init to be untraced rather than for the socket to close.
+/// Only one process may trace init, and an old monitor's attachment may outlive its control
+/// socket. Both the shared ownership lock and the old attachment must be released before
+/// a new monitor can choose either backend, including upgrades from older monitors.
 bool stop_monitor() {
-    if (!monitor_is_running()) {
-        SAY("no monitor owns the control socket, nothing to stop");
-        return true;
+    const bool running = monitor_is_running();
+    if (running && !send_control_command(EXIT)) return false;
+
+    const std::string lock_path = zygiskd::GetTmpPath() + init_agent::kSocketName + ".lock";
+    const int lock_fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock_fd < 0) {
+        // On first install the working directory need not exist yet. No
+        // monitor can own its lock in that case, but still check old tracers.
+        return errno == ENOENT && !running && get_tracer_pid(1) <= 0;
     }
-    if (!send_control_command(EXIT)) return false;
 
     constexpr int kAttempts = 50;
     constexpr useconds_t kDelayUs = 200 * 1000;
     for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        if (get_tracer_pid(1) <= 0) {
+        const bool stopped = flock(lock_fd, LOCK_EX | LOCK_NB) == 0 && get_tracer_pid(1) <= 0;
+        if (stopped) {
+            close(lock_fd);
             SAY("the previous monitor is gone");
             return true;
         }
         usleep(kDelayUs);
     }
-    WARN("the previous monitor is still tracing init");
+    close(lock_fd);
+    WARN("the previous monitor still owns its lock or traces init");
     return false;
 }
 
-/// Refreshes the daemon's module snapshot and attaches whatever is up and not yet hooked,
-/// then waits for the verdict. Idempotent, and a no-op when no zygote is running.
+/// Refreshes the daemon's module snapshot when safe and attaches whatever is up and not yet
+/// hooked, then waits for the verdict. A no-op when no zygote is running.
 RearmResult arm(bool ignore_disable) { return send_rearm_command(ignore_disable); }
 
 /// Our workaround for a zygote we cannot fix in place: the unhook path runs on a forked
@@ -559,12 +592,8 @@ void fan_out(const char *script, bool async, bool ignore_disable) {
 
 // --- The stages ---------------------------------------------------------------------------
 
-/// Puts the injector where zygote can read it and starts the monitor, which seizes init and
-/// catches every zygote it forks from then on.
-bool install() { return stage_work_directory() && start_monitor(); }
-
-/// Waits for a monitor to own the control socket. The monitor initialises its ptrace handler
-/// before its socket handler, so an answer here also means init has been seized.
+/// Waits for a monitor to own the control socket. The monitor publishes its socket only
+/// after initialising its selected backend, so an answer here also means it is ready.
 bool wait_for_monitor() {
     constexpr int kAttempts = 50;
     constexpr useconds_t kDelayUs = 200 * 1000;
@@ -574,6 +603,10 @@ bool wait_for_monitor() {
     }
     return false;
 }
+
+/// Puts the injector where zygote can read it and starts the monitor without
+/// blocking post-fs-data on agent bootstrap. Hot install waits for readiness separately.
+bool install() { return stage_work_directory() && start_monitor(); }
 
 /// init reaches zygote-start after post-fs-data, so there is normally no zygote to inject
 /// here; a device that starts one earlier through persist.sys.zygote.early is armed by the
@@ -585,7 +618,7 @@ int post_fs_data(const StageOptions &options) {
 }
 
 /// Arms a system whose zygote is already up, and reports the verdict. A normal boot reaches
-/// this before zygote exists, where the monitor seized on init does the work, so it is a
+/// this before zygote exists, where the monitor handles subsequent events, so it is a
 /// no-op that holds up neither the stage nor the boot.
 int arm_running_system(const StageOptions &options) {
     if (find_zygotes().empty()) return EXIT_SUCCESS;
@@ -631,8 +664,8 @@ int service(const StageOptions &options) {
 }
 
 /// ksud runs this after moving the new module directory over the live one, while the old
-/// monitor still traces init through binaries that are gone, and runs no other stage. The
-/// zygote in front of us carries the previous version of the injector, so it is replaced
+/// monitor still owns lifecycle events through binaries that are gone, and runs no other
+/// stage. The zygote in front of us carries the previous version of the injector, so it is replaced
 /// rather than injected into -- but only on a debug build, where whoever installed this is
 /// iterating on the injector and wants the new one in front of them. A release install arms
 /// the new monitor and stops there: restarting zygote takes every running app down with it,
@@ -643,18 +676,13 @@ int hot_install(const StageOptions &) {
         return EXIT_SUCCESS;
     }
 
-    // Deliberately not fatal: a monitor that outlasts the wait finds the control socket
-    // owned and stands down, which is the only sane answer left.
-    stop_monitor();
+    // A late-ready old monitor must not be mistaken for the new one.
+    if (!stop_monitor()) return EXIT_FAILURE;
 
     SAY("starting the new monitor");
     if (!install()) return EXIT_FAILURE;
 
-    // The new monitor answering its control socket is what says this install took, so it is
-    // waited for whether or not a restart follows. On a debug build it also orders that
-    // restart, which must not land before the monitor can catch the zygote it replaces.
-    // Together with the wait above this is at most 20 seconds, inside ksud's 30 second
-    // budget.
+    // The new control socket confirms readiness before success or a debug zygote restart.
     if (!wait_for_monitor()) {
         ERR("the new monitor did not take the control socket, NeoZygisk will start on the "
             "next boot");
