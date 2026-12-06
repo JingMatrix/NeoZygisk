@@ -39,6 +39,7 @@ public:
     void Stop();
     void Loop();
     bool RegisterHandler(EventHandler &handler, uint32_t events);
+    bool UnregisterHandler(EventHandler &handler);
 
 private:
     int epoll_fd_;

@@ -1,11 +1,14 @@
 #pragma once
 
 #include <link.h>
+#include <sys/types.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 // Define SHT_GNU_HASH if it's not available in the included headers.
 #ifndef SHT_GNU_HASH
@@ -16,22 +19,32 @@ namespace ElfParser {
 
 /**
  * @class ElfImage
- * @brief Parses a loaded ELF binary (typically a shared library) from memory to find symbol
+ * @brief Parses the file backing a loaded ELF binary (typically a shared library) to find symbol
  * addresses.
  *
- * This class finds a shared library loaded in the current process's memory,
- * memory-maps its corresponding file, and parses the ELF structures to allow
+ * This class finds a shared library loaded in the current process's memory or accepts its
+ * path and mapping base, memory-maps the corresponding file, and parses the ELF structures to allow
  * for efficient symbol lookups. It supports GNU hash, System V hash, and linear
  * scanning of the symbol table.
  */
 class ElfImage {
 public:
+    struct Symbol {
+        uintptr_t address;
+        ElfW(Addr) value;
+        size_t size;
+    };
     /**
      * @brief Constructs an ElfImage object for a given library.
      * @param library_name A view of the library's name (e.g., "libc.so").
      *        The class will find the full path of the loaded library.
      */
     explicit ElfImage(std::string_view library_name);
+
+    // Parse a target process's on-disk ELF using its zero-offset mapping.
+    ElfImage(std::string_view path, uintptr_t mapping_base);
+    // Check the device and inode when an expected inode is supplied.
+    ElfImage(std::string_view path, uintptr_t mapping_base, dev_t dev, ino_t inode);
 
     /**
      * @brief Destructor that unmaps the memory-mapped ELF file.
@@ -50,6 +63,21 @@ public:
      * @return The absolute virtual address of the symbol if found; otherwise, 0.
      */
     ElfW(Addr) findSymbolAddress(std::string_view symbol_name) const;
+
+    // Returns the recorded ELF symbol size, or zero when no sized symbol exists.
+    ElfW(Xword) findSymbolSize(std::string_view symbol_name) const;
+    // Only an exact function entry is accepted; used to bound direct-branch following.
+    size_t findFunctionSize(uintptr_t address) const;
+    // The existing hash/cache lookup also accepts zero-sized function symbols.
+    std::optional<Symbol> findFunctionSymbol(std::string_view symbol_name) const;
+    enum class SymbolTable { Dynamic, Static };
+    // An explicit table lookup requires a sized function; .dynsym results must be exported.
+    std::optional<Symbol> findFunctionSymbol(std::string_view symbol_name, SymbolTable table) const;
+    // Read from the validated ELF file, never from the tracee's address space.
+    bool readExecutable(uintptr_t address, void* out, size_t size) const;
+    std::vector<uintptr_t> scanExecutable(const unsigned char* pattern, size_t size) const;
+    bool containsExecutable(uintptr_t address, size_t size) const;
+    ElfW(Half) machine() const { return header_ ? header_->e_machine : 0; }
 
     /**
      * @brief A template helper to get the symbol address cast to a specific type.
@@ -73,7 +101,7 @@ public:
      * @brief Checks if the ELF image was successfully loaded and parsed.
      * @return True if the object is valid, false otherwise.
      */
-    bool isValid() const { return base_address_ != nullptr && header_ != nullptr; }
+    bool isValid() const { return validated_ && base_address_ != nullptr; }
 
     /**
      * @brief Gets the full path of the loaded library file.
@@ -82,44 +110,49 @@ public:
     const std::string& getLibraryPath() const { return library_path_; }
 
 private:
-    /**
-     * @brief Finds the file offset of a symbol using the most efficient available method.
-     * @param symbol_name The name of the symbol.
-     * @param gnu_hash The pre-calculated GNU hash of the symbol name.
-     * @param sysv_hash The pre-calculated System V hash of the symbol name.
-     * @return The file offset of the symbol if found; otherwise, 0.
-     */
-    ElfW(Addr)
-        findSymbolOffset(std::string_view symbol_name, uint32_t gnu_hash, uint32_t sysv_hash) const;
+    void mapFile();
+    bool inFile(uint64_t offset, uint64_t size) const;
+    std::optional<uint64_t> fileOffset(ElfW(Addr) vaddr, size_t size,
+                                       bool executable = false) const;
+    bool initDynamic();
+    bool initHash(const uint32_t* hash, size_t available, bool gnu);
 
     /**
-     * @brief Symbol lookup using the .gnu.hash section.
-     * @param symbol_name The name of the symbol.
-     * @param gnu_hash The GNU hash of the symbol name.
-     * @return The file offset of the symbol if found; otherwise, 0.
+     * @brief Finds a symbol using the most efficient available method.
+     * @param name The name of the symbol.
+     * @return A pointer to the symbol table entry if found; otherwise, nullptr.
      */
-    ElfW(Addr) findSymbolByGnuHash(std::string_view symbol_name, uint32_t gnu_hash) const;
+    const ElfW(Sym) * findSymbol(std::string_view name) const;
+    bool matchesName(const ElfW(Sym) * symbol, std::string_view name, bool dynamic) const;
 
     /**
-     * @brief Symbol lookup using the .hash section (System V hash).
-     * @param symbol_name The name of the symbol.
-     * @param sysv_hash The System V hash of the symbol name.
-     * @return The file offset of the symbol if found; otherwise, 0.
+     * @brief Symbol lookup using the GNU hash table (.gnu.hash or DT_GNU_HASH).
+     * @param name The name of the symbol.
+     * @param hash The GNU hash of the symbol name.
+     * @return A pointer to the symbol table entry if found; otherwise, nullptr.
      */
-    ElfW(Addr) findSymbolBySysvHash(std::string_view symbol_name, uint32_t sysv_hash) const;
+    const ElfW(Sym) * findSymbolByGnuHash(std::string_view name, uint32_t hash) const;
+
+    /**
+     * @brief Symbol lookup using the System V hash table (.hash or DT_HASH).
+     * @param name The name of the symbol.
+     * @param hash The System V hash of the symbol name.
+     * @return A pointer to the symbol table entry if found; otherwise, nullptr.
+     */
+    const ElfW(Sym) * findSymbolBySysvHash(std::string_view name, uint32_t hash) const;
 
     /**
      * @brief Symbol lookup via a linear scan of the .symtab section.
      * @param symbol_name The name of the symbol.
-     * @return The file offset of the symbol if found; otherwise, 0.
+     * @return A pointer to the symbol table entry if found; otherwise, nullptr.
      */
-    ElfW(Addr) findSymbolByLinearScan(std::string_view symbol_name);
+    const ElfW(Sym) * findSymbolByLinearScan(std::string_view symbol_name) const;
 
     /**
      * @brief Populates the internal symbol cache by reading the .symtab section.
      * This is called on-demand by linear scan lookups.
      */
-    void buildSymbolCache();
+    void buildSymbolCache() const;
 
     /**
      * @brief Calculates the System V hash for a symbol name.
@@ -151,21 +184,30 @@ private:
     void* map_base_ = nullptr;
     off_t map_size_ = 0;
     ElfW(Ehdr) * header_ = nullptr;
-    off_t bias_ = -1;
+    const ElfW(Phdr) * phdr_ = nullptr;
+    uintptr_t runtime_bias_ = 0;
+    bool base_is_load_bias_ = false;
+    bool validated_ = false;
+    dev_t expected_dev_ = 0;
+    ino_t expected_inode_ = 0;
 
-    // Pointers to key ELF sections
+    // Pointers to key ELF symbol and string tables (from section headers or PT_DYNAMIC)
     ElfW(Sym) * dynsym_ = nullptr;
+    ElfW(Off) dynsym_count_ = 0;
     const char* dynstr_ = nullptr;
+    size_t dynstr_size_ = 0;
     ElfW(Sym) * symtab_ = nullptr;
     const char* strtab_ = nullptr;
+    size_t strtab_size_ = 0;
     ElfW(Off) symtab_count_ = 0;
 
-    // System V hash section data
+    // System V hash table data
     uint32_t nbucket_ = 0;
     uint32_t* bucket_ = nullptr;
     uint32_t* chain_ = nullptr;
+    size_t chain_count_ = 0;
 
-    // GNU hash section data
+    // GNU hash table data
     uint32_t gnu_nbucket_ = 0;
     uint32_t gnu_symindx_ = 0;
     uint32_t gnu_bloom_size_ = 0;
@@ -173,9 +215,10 @@ private:
     ElfW(Addr) * gnu_bloom_filter_ = nullptr;
     uint32_t* gnu_bucket_ = nullptr;
     uint32_t* gnu_chain_ = nullptr;
+    size_t gnu_chain_count_ = 0;
 
     // Cache for linear symbol lookups
-    std::unordered_map<std::string_view, const ElfW(Sym)*> symbol_cache_;
+    mutable std::unordered_map<std::string_view, const ElfW(Sym)*> symbol_cache_;
 };
 
 constexpr uint32_t ElfImage::calculateSysvHash(std::string_view name) {

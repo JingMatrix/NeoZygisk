@@ -16,10 +16,15 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "bionic_syscall_resolver.hpp"
 #include "daemon.hpp"
+#include "elf_parser.hpp"
+#include "init_agent_patch.hpp"
 #include "logging.hpp"
 #include "main.hpp"
 #include "misc.hpp"
@@ -29,7 +34,7 @@
  * @brief Shared logic to remotely load and initialize the injector library.
  */
 static bool execute_remote_injection(int pid, struct user_regs_struct &regs, const char *lib_path,
-                                     TraceMode mode, bool *hooked) {
+                                     TraceMode mode, bool *hooked, uintptr_t interrupted_pc = 0) {
 #if defined(__aarch64__)
     // Clear the BTYPE field (bits 10 and 11) in PSTATE.
     // Whatever indirect branch the tracee last took may have left BTYPE at 0b11.
@@ -43,6 +48,110 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     auto map = MapInfo::Scan(std::to_string(pid));
     auto local_map = MapInfo::Scan();
     auto libc_return_addr = find_module_return_addr(map, "libc.so");
+
+    std::optional<BionicSyscall::Targets> init_targets;
+    std::unique_ptr<ElfParser::ElfImage> init_libc;
+    if (mode == TraceMode::INIT_AGENT) {
+        // Preflight is read-only and precedes any remote dlopen/agent entry.
+        // Matching a syscall in the on-disk ELF does not establish that
+        // init still runs those bytes: compare the actual stopped process too.
+        const MapInfo *libc_map = nullptr;
+        for (const auto &info : map) {
+            if (info.offset != 0 || !info.path.ends_with("/libc.so") || !info.inode) continue;
+            if (libc_map && (libc_map->dev != info.dev || libc_map->inode != info.inode)) {
+                LOGE("ambiguous PID1 libc mappings");
+                return false;
+            }
+            libc_map = &info;
+        }
+        if (!libc_map) {
+            LOGE("cannot identify PID1 libc for syscall preflight");
+            return false;
+        }
+        init_libc = std::make_unique<ElfParser::ElfImage>(libc_map->path, libc_map->start,
+                                                          libc_map->dev, libc_map->inode);
+        const auto &libc = *init_libc;
+        if (!libc.isValid()) {
+            LOGE("PID1 libc is invalid, unreadable or differs from its mapped inode");
+            return false;
+        }
+#if defined(__aarch64__)
+        if (libc.machine() != EM_AARCH64) return false;
+#elif defined(__arm__)
+        if (libc.machine() != EM_ARM) return false;
+#elif defined(__x86_64__)
+        if (libc.machine() != EM_X86_64) return false;
+#elif defined(__i386__)
+        if (libc.machine() != EM_386) return false;
+#endif
+        BionicSyscall::Resolver resolver(libc);
+        auto resolved = resolver.resolve();
+        if (!resolved) {
+            LOGE("PID1 syscall targets are not provably reachable through Bionic wrappers");
+            return false;
+        }
+        const auto read = [pid](uintptr_t address, void *data, size_t size) {
+            return read_proc(pid, address, data, size) == static_cast<ssize_t>(size);
+        };
+        const auto mapped_executable = [&](uintptr_t address, size_t size) {
+            for (const auto &region : map)
+                if (region.dev == libc_map->dev && region.inode == libc_map->inode &&
+                    (region.perms & PROT_EXEC) && address >= region.start && address < region.end &&
+                    size <= region.end - address)
+                    return true;
+            return false;
+        };
+        for (const auto &target : resolved->hooks) {
+            if (!mapped_executable(target.address, target.size) ||
+                (target.public_address &&
+                 !mapped_executable(target.public_address, target.public_size)) ||
+                (target.bridge_address &&
+                 !mapped_executable(target.bridge_address, target.bridge_size)) ||
+                (target.veneer_address &&
+                 !mapped_executable(target.veneer_address, target.veneer_size))) {
+                LOGE("PID1 syscall target is outside its validated libc mapping");
+                return false;
+            }
+        }
+
+        // A restarted monitor adopts the branches left by the previous agent, not its
+        // IPC initialization flag. Verify both branches before any remote dlopen.
+        const MapInfo *agent_map = nullptr;
+        bool resident = false;
+        for (const auto &info : map) {
+            if (!info.path.ends_with("/libinit_agent.so") &&
+                !info.path.ends_with("/libinit_agent.so (deleted)"))
+                continue;
+            resident = true;
+            if (!agent_map && info.offset == 0 && info.inode) agent_map = &info;
+        }
+        if (resident) {
+            struct stat staged{};
+            if (!agent_map || stat(lib_path, &staged) || staged.st_dev != agent_map->dev ||
+                staged.st_ino != agent_map->inode)
+                return false;
+            ElfParser::ElfImage agent(agent_map->path, agent_map->start, agent_map->dev,
+                                      agent_map->inode);
+            if (!agent.isValid() || agent.machine() != libc.machine()) return false;
+            std::array<uintptr_t, 2> replacements{agent.findSymbolAddress("neo_init_execve"),
+                                                  agent.findSymbolAddress("neo_init_wait4")};
+            const uintptr_t execveat = agent.findSymbolAddress("neo_init_execveat");
+            if (!verify_existing_init_agent_hooks(pid, libc, *resolved, replacements, execveat)) {
+                LOGE("resident init syscall hooks do not match the mapped agent");
+                return false;
+            }
+            LOGI("adopted existing init agent hooks");
+            if (hooked) *hooked = true;
+            return true;
+        }
+
+        for (const auto &target : resolved->hooks)
+            if (!resolver.verifyRuntime(target, read)) {
+                LOGE("PID1 syscall code differs from its validated libc ELF");
+                return false;
+            }
+        init_targets = *resolved;
+    }
 
     // Remotely call dlopen(lib_path, RTLD_NOW)
     LOGV("executing remote call to dlopen(\"%s\")", lib_path);
@@ -137,8 +246,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     // inode is zero.
     dev_t lib_dev = 0;
     ino_t lib_inode = 0;
+    const char *lib_basename = strrchr(lib_path, '/');
+    lib_basename = lib_basename ? lib_basename + 1 : lib_path;
     for (const auto &info : map) {
-        if (info.inode != 0 && info.path.find("libzygisk.so") != std::string::npos) {
+        if (info.inode != 0 && info.path.find(lib_basename) != std::string::npos) {
             lib_dev = info.dev;
             lib_inode = info.inode;
             break;
@@ -171,6 +282,41 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     if (!entry_returned) {
         LOGE("the injector's entry function did not return cleanly in process %d", pid);
         return false;
+    }
+
+    if (mode == TraceMode::INIT_AGENT && static_cast<uint32_t>(reported) != 0) {
+        std::array<uintptr_t, 2> replacements{};
+        const char *names[] = {"neo_init_execve", "neo_init_wait4"};
+        for (size_t i = 0; i < replacements.size(); ++i) {
+            args = {static_cast<long>(remote_handle),
+                    static_cast<long>(push_string(pid, regs, names[i]))};
+            bool resolved = false;
+            replacements[i] = remote_call(pid, regs, (uintptr_t) dlsym_addr,
+                                          (uintptr_t) libc_return_addr, args, &resolved);
+            if (!resolved || !replacements[i]) return false;
+        }
+        uintptr_t execveat_replacement = 0;
+        if (init_targets && init_targets->hooks[0].entry == BionicSyscall::EntryKind::Execveat) {
+            args = {static_cast<long>(remote_handle),
+                    static_cast<long>(push_string(pid, regs, "neo_init_execveat"))};
+            bool resolved = false;
+            execveat_replacement = remote_call(pid, regs, (uintptr_t) dlsym_addr,
+                                               (uintptr_t) libc_return_addr, args, &resolved);
+            if (!resolved || !execveat_replacement) return false;
+        }
+        const auto revalidate = [&] {
+            BionicSyscall::Resolver resolver(*init_libc);
+            const auto read = [pid](uintptr_t address, void *data, size_t size) {
+                return read_proc(pid, address, data, size) == static_cast<ssize_t>(size);
+            };
+            for (const auto &target : init_targets->hooks)
+                if (!resolver.verifyRuntime(target, read)) return false;
+            return true;
+        };
+        if (!init_targets ||
+            !install_init_agent_hooks(pid, *init_targets, replacements, execveat_replacement,
+                                      interrupted_pc, revalidate))
+            return false;
     }
 
     // What entry() returned: whether it installed hooks, or only mapped itself because the
@@ -398,7 +544,7 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 #endif
 
     // Execute the shared remote injection logic
-    bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked);
+    bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked, backup.REG_IP);
 
     // Restore State directly, whether or not the injection worked: the target is running
     // with the registers we hijacked, and resuming it with those would send it to our fake
@@ -490,8 +636,10 @@ static bool wait_for_process(int pid, int *status) {
  */
 static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
     std::string lib_path = zygiskd::GetTmpPath();
-    lib_path += "/lib" LP_SELECT("", "64") "/libzygisk.so";
-    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER;
+    lib_path += mode == TraceMode::INIT_AGENT ? "/lib" LP_SELECT("", "64") "/libinit_agent.so"
+                                              : "/lib" LP_SELECT("", "64") "/libzygisk.so";
+    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER ||
+                           mode == TraceMode::INIT_AGENT;
 
     if (process_started) {
         return inject_after_start(pid, lib_path.c_str(), mode, hooked);
@@ -544,10 +692,12 @@ static bool detach_with_gki_workaround(int pid, int detach_signal) {
 
 // --- Strategy 1: PTRACE_SEIZE (Preferred) ---
 
-static bool trace_with_seize(int pid, TraceMode mode, bool *hooked) {
+static bool trace_with_seize(int pid, TraceMode mode, bool *hooked, bool require_idle,
+                             bool *deferred) {
     LOGV("trying PTRACE_SEIZE on pid %d", pid);
 
-    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER;
+    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER ||
+                           mode == TraceMode::INIT_AGENT;
 
     int options = process_started ? 0 : PTRACE_O_EXITKILL;
     // PTRACE_O_EXITKILL ensures target dies if we crash, preventing a zombie state.
@@ -582,6 +732,23 @@ static bool trace_with_seize(int pid, TraceMode mode, bool *hooked) {
                                       : STOPPED_WITH(SIGSTOP, PTRACE_EVENT_STOP);
 
     if (valid_stop) {
+        if (require_idle) {
+            user_regs_struct stopped{};
+            if (!get_regs(pid, stopped)) {
+                ptrace(PTRACE_DETACH, pid, 0, 0);
+                return false;
+            }
+            if (!is_poll_syscall(stopped.REG_SYSNR) ||
+                (static_cast<long>(stopped.REG_RET) != -EINTR &&
+                 static_cast<long>(stopped.REG_RET) != -512 &&
+                 static_cast<long>(stopped.REG_RET) != -513 &&
+                 static_cast<long>(stopped.REG_RET) != -514 &&
+                 static_cast<long>(stopped.REG_RET) != -516)) {
+                LOGW("recovery target %d left its interruptible poll; skipping injection", pid);
+                if (ptrace(PTRACE_DETACH, pid, 0, 0) == 0 && deferred) *deferred = true;
+                return false;
+            }
+        }
         arm_seccomp_events(pid, options);
 
         // 1. Inject Payload
@@ -706,12 +873,17 @@ static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
  *
  * @return True on success, false on failure.
  */
-bool trace_target(int pid, TraceMode mode, bool *hooked) {
+bool trace_target(int pid, TraceMode mode, bool *hooked, bool require_idle, bool *deferred) {
     LOGI("attaching to pid %d in %s mode", pid, name_of(mode));
     if (hooked != nullptr) *hooked = false;
+    if (deferred) *deferred = false;
+    if (require_idle && !is_zygote_idle(pid)) {
+        if (deferred) *deferred = true;
+        return false;
+    }
 
     // 1. Try SEIZE (Modern, robust handling of group stops)
-    if (trace_with_seize(pid, mode, hooked)) {
+    if (trace_with_seize(pid, mode, hooked, require_idle, deferred)) {
         LOGI("injected pid %d and detached, via PTRACE_SEIZE", pid);
         return true;
     }
@@ -719,14 +891,14 @@ bool trace_target(int pid, TraceMode mode, bool *hooked) {
     // 2. Check for fallback condition
     // PTRACE_SEIZE returns EIO if the process state prohibits seizing,
     // or sometimes if security modules interfere.
-    if (errno == EIO) {
+    if (!require_idle && mode != TraceMode::INIT_AGENT && errno == EIO) {
         LOGW("PTRACE_SEIZE failed with EIO, attempting fallback to PTRACE_ATTACH");
 
         if (trace_with_attach(pid, mode, hooked)) {
             LOGI("injected pid %d and detached, via PTRACE_ATTACH", pid);
             return true;
         }
-    } else {
+    } else if (!deferred || !*deferred) {
         // If it wasn't EIO (e.g., EPERM, ESRCH), Attach will likely fail too,
         // or the error is fatal.
         PLOGE("PTRACE_SEIZE on pid %d", pid);

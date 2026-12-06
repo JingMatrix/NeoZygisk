@@ -4,6 +4,7 @@
 #include <sys/types.h>
 
 #include <string>
+#include <vector>
 
 struct mount_info {
     unsigned int id;
@@ -18,7 +19,7 @@ struct mount_info {
     std::string raw_info;
 };
 
-void hook_entry(void *start_addr, size_t block_size);
+bool hook_entry(void *start_addr, size_t block_size);
 
 void hookJniNativeMethods(JNIEnv *env, const char *clz, JNINativeMethod *methods, int numMethods);
 
@@ -34,6 +35,6 @@ void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor)
 
 void send_seccomp_event_if_needed();
 
-void trigger_zygote_hooks();
+bool trigger_zygote_hooks();
 
 std::vector<mount_info> check_zygote_traces(uint32_t info_flags);

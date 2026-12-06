@@ -13,7 +13,9 @@
 
 #include "daemon.hpp"
 #include "logging.hpp"
+#include "main.hpp"
 #include "monitor.hpp"
+#include "process.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -32,9 +34,10 @@ constexpr int kAttachTimeoutMs = 20 * 1000;
 /// Polls rather than blocks, so a wedged tracer cannot hold the monitor's only thread for
 /// good. Returns the exit status, or -1 for a child that outlasted the wait and is left to
 /// the SIGCHLD handler.
-int wait_bounded(pid_t pid, int timeout_ms) {
+int wait_bounded(pid_t pid, int timeout_ms, AppMonitor& monitor) {
     constexpr int kStepMs = 50;
     for (int waited = 0; waited < timeout_ms; waited += kStepMs) {
+        monitor.drain_init_events();
         int status = 0;
         pid_t done = waitpid(pid, &status, WNOHANG | __WALL);
         if (done == pid) return status;
@@ -70,18 +73,86 @@ ZygoteAbiManager::ZygoteAbiManager(AppMonitor& monitor, bool is_64bit)
 
 const Status& ZygoteAbiManager::get_status() const { return status_; }
 
+bool ZygoteAbiManager::can_accept_confirmation() const {
+    return status_.supported && status_.daemon_running && status_.daemon_pid > 0;
+}
+
+void ZygoteAbiManager::invalidate_daemon_session(std::string_view reason) {
+    status_.daemon_running = false;
+    status_.daemon_info.clear();
+    status_.daemon_error_info.assign(reason);
+    hooked_.clear();
+    pending_injections_.clear();
+    if (status_.zygote == ZygoteState::Injected || status_.zygote == ZygoteState::Injecting)
+        status_.zygote = ZygoteState::NeedsRestart;
+}
+
 void ZygoteAbiManager::notify_injected(pid_t pid) {
-    if (pid > 0) hooked_.insert(pid);
+    if (pid <= 0 || !can_accept_confirmation()) {
+        LOGW("ignore stale Zygote confirmation for pid %d: daemon session unavailable", pid);
+        return;
+    }
+    hooked_.insert(pid);
     status_.zygote = ZygoteState::Injected;
 }
 
+void ZygoteAbiManager::begin_injection(pid_t pid) {
+    pending_injections_[pid] = status_.daemon_pid;
+    status_.zygote = ZygoteState::Injecting;
+}
+
+bool ZygoteAbiManager::is_pending_injection(pid_t pid) const {
+    const auto it = pending_injections_.find(pid);
+    return it != pending_injections_.end() && can_accept_confirmation() &&
+           it->second == status_.daemon_pid;
+}
+
+std::vector<pid_t> ZygoteAbiManager::recovery_candidates() {
+    monitor_.reap_finished_injectors();
+    std::vector<pid_t> candidates;
+    for (auto pid : find_processes_by_exe(program_path_)) {
+        if (get_ppid(pid) != 1 || !has_zygote_cmdline(pid) || hooked_.contains(pid) ||
+            is_pending_injection(pid) || has_library_mapped(pid, "libzygisk.so"))
+            continue;
+        candidates.push_back(pid);
+    }
+    return candidates;
+}
+
+void ZygoteAbiManager::finish_injection(pid_t pid, int result) {
+    auto it = pending_injections_.find(pid);
+    if (it == pending_injections_.end()) return;  // Already reaped or invalidated.
+    const pid_t session = it->second;
+    pending_injections_.erase(it);
+    if (session == status_.daemon_pid && WIFEXITED(result) && WEXITSTATUS(result) == TRACE_HOOKED &&
+        get_program(pid) == program_path_ && can_accept_confirmation()) {
+        notify_injected(pid);
+    } else {
+        LOGW("zygote %d injection not confirmed: %s", pid, parse_status(result).c_str());
+        status_.zygote = ZygoteState::NeedsRestart;
+    }
+}
+
+void ZygoteAbiManager::notify_reaped(pid_t pid) {
+    const bool pending = pending_injections_.erase(pid) != 0;
+    const bool confirmed = hooked_.erase(pid) != 0;
+    if ((pending || confirmed) && hooked_.empty())
+        status_.zygote =
+            pending_injections_.empty() ? ZygoteState::NotInjected : ZygoteState::Injecting;
+}
+
 void ZygoteAbiManager::set_daemon_info(std::string_view info) {
+    if (!can_accept_confirmation()) {
+        LOGW("ignore daemon info without active daemon session");
+        return;
+    }
     status_.daemon_info = without_trailing_nuls(info);
+    status_.daemon_error_info.clear();
 }
 
 void ZygoteAbiManager::set_daemon_crashed(std::string_view error) {
-    status_.daemon_running = false;
-    status_.daemon_error_info = without_trailing_nuls(error);
+    if (status_.supported && status_.daemon_pid > 0)
+        invalidate_daemon_session(without_trailing_nuls(error));
 }
 
 bool ZygoteAbiManager::is_in_crash_loop() {
@@ -100,9 +171,10 @@ bool ZygoteAbiManager::ensure_daemon_created(bool* started) {
     if (started) *started = false;
     if (status_.daemon_pid == -1) {
         // Nothing the previous daemon confirmed carries over: its socket, companions and
-        // module memfds went with it. What still carries our library is rearm()'s to judge.
+        // module memfds went with it. Keep NeedsRestart until rearm examines
+        // potentially mapped-but-unconfirmed processes.
         hooked_.clear();
-        status_.zygote = ZygoteState::NotInjected;
+        if (status_.zygote == ZygoteState::Injected) status_.zygote = ZygoteState::NeedsRestart;
         auto pid = fork();
         if (pid < 0) {
             PLOGE("create daemon (abi=%s)", abi_name_);
@@ -146,26 +218,30 @@ bool ZygoteAbiManager::handle_daemon_exit_if_match(int pid, int process_status) 
     if (status_.supported && pid == status_.daemon_pid) {
         auto status_str = parse_status(process_status);
         LOGW("ZygoteAbiManager: daemon%s (pid %d) exited: %s", abi_name_, pid, status_str.c_str());
-        status_.daemon_running = false;
-        // Clear the pid so ensure_daemon_created() can start a replacement. Losing the
-        // daemon is routine under a temp root: `ksud unload` SIGKILLs every holder of a
-        // [ksu_driver] fd, and zygiskd holds one for its whole life.
+        // Losing the daemon is routine under a temp root: `ksud unload` SIGKILLs every
+        // holder of a [ksu_driver] fd, and zygiskd holds one for its whole life.
+        // On SIGCHLD, invalidate every confirmation belonging to the old
+        // daemon session. The existing explicit rearm path performs a fresh
+        // process scan; a library mapping alone is insufficient.
+        const std::string reason = status_.daemon_running || status_.daemon_error_info.empty()
+                                       ? status_str
+                                       : status_.daemon_error_info;
+        invalidate_daemon_session(reason);
+        // Clear the pid so ensure_daemon_created() can start a replacement.
         status_.daemon_pid = -1;
-        if (status_.daemon_error_info.empty()) {
-            status_.daemon_error_info = status_str;
-        }
         monitor_.update_status();
         return true;
     }
     return false;
 }
 
-bool ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const char* what) {
+ZygoteAbiManager::AttachResult ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag,
+                                                                const char* what) {
     LOGI("rearm: attaching to running %s (pid %d)", what, pid);
     auto child = fork();
     if (child == -1) {
         PLOGE("fork injector for %s", what);
-        return false;
+        return AttachResult::Failed;
     }
     if (child == 0) {
         execl(tracer_path_.c_str(), basename(tracer_path_.c_str()), "trace",
@@ -176,31 +252,37 @@ bool ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const ch
         _exit(TRACE_FAILED);
     }
 
-    // Waited for, unlike the boot path, which has the ptrace event loop to get back to: the
-    // heartbeat runs inside the remote call, so the exit status covers it, and this is the
-    // last moment the answer can be used. Processes init forks sit in a ptrace stop until
-    // this returns, the same cost the module refresh below already pays.
-    int status = wait_bounded(child, kAttachTimeoutMs);
-    if (status == -1) return false;
+    // Waited for, unlike the boot path, which has the event loop to get back to: the
+    // heartbeat and hook installation run inside the remote call, so the exit status covers
+    // both, and this is the last moment the answer can be used. In the ptrace backend, child
+    // stops may wait for the event loop; in the agent backend, drain pre-exec IPC during the
+    // wait so those children can be captured before their bounded handshake expires.
+    int status = wait_bounded(child, kAttachTimeoutMs, monitor_);
+    if (status == -1) return AttachResult::Failed;
     if (!WIFEXITED(status)) {
         LOGE("rearm: the injector for %s (pid %d) died: %s", what, pid,
              parse_status(status).c_str());
-        return false;
+        return AttachResult::Failed;
     }
     switch (WEXITSTATUS(status)) {
     case TRACE_HOOKED:
         hooked_.insert(pid);
-        return true;
+        return AttachResult::Injected;
+    case TRACE_DEFERRED:
+        return strcmp(mode_flag, "--recover") == 0 ? AttachResult::Deferred : AttachResult::Failed;
     case TRACE_MAPPED_ONLY:
         LOGE("rearm: %s (pid %d) took our library but got no hooks", what, pid);
-        return false;
+        return AttachResult::Failed;
     default:
         LOGE("rearm: the injector for %s (pid %d) failed", what, pid);
-        return false;
+        return AttachResult::Failed;
     }
 }
 
-RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
+RearmResult ZygoteAbiManager::rearm(bool ignore_disable, bool steady_only) {
+    // epoll may dispatch REARM before SIGCHLD in the same batch. Reap only
+    // owned injector children; unfinished (including detached) ones stay pending.
+    monitor_.reap_finished_injectors();
     // Every app process is a forked zygote that never execs, so the whole running system
     // reports this same executable: a zygote is one that init started and that argv says is
     // one. Parentage alone would also admit a daemon that backgrounded itself out of a boot
@@ -226,7 +308,7 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
 
     if (zygote_pids.empty()) {
         // A normal boot reaches this on every service stage, long before zygote exists. The
-        // monitor is already seized on init and will catch it the usual way, with the daemon
+        // monitor already receives init lifecycle events and will catch it, with the daemon
         // it forks then, which is why nothing is started above.
         LOGI("rearm: no running zygote for %s, nothing to attach", program_path_.c_str());
         return RearmResult::NoZygote;
@@ -240,12 +322,24 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
         return RearmResult::Failed;
     }
 
-    // A daemon that outlived a module change still holds the previous snapshot, so have it
-    // rescan before anything is injected against it. One just forked needs none, and asking
-    // it anyway would block this thread in Connect()'s retries until it binds its socket --
-    // unless this rearm wants the disabled modules too, which its startup scan knew nothing
-    // about.
-    if ((!daemon_started || ignore_disable) && !zygiskd::RefreshModules(ignore_disable)) {
+    // ReadModules hands out snapshot-relative indices and companion connections.
+    // Once a zygote is injected (or its injector is running), replacing that
+    // snapshot closes live companions, including a system_server still inside
+    // pre-specialize. Service rearm must be a no-op for that session. A real
+    // ZygoteRestart already rescans after retiring the old framework.
+    const bool live_snapshot = std::any_of(zygote_pids.begin(), zygote_pids.end(), [&](pid_t pid) {
+        return injection_in_flight(pid) || is_pending_injection(pid) ||
+               has_library_mapped(pid, "libzygisk.so");
+    });
+    // With no live snapshot, a daemon that outlived a module change still holds the
+    // previous snapshot, so have it rescan before injection. One just forked needs none,
+    // and asking it anyway would block this thread in Connect()'s retries until it binds
+    // its socket -- unless this rearm wants the disabled modules too, which its startup
+    // scan knew nothing about.
+    if (live_snapshot) {
+        LOGI(
+            "rearm: keeping live module snapshot and companion connections; changes require a zygote restart");
+    } else if ((!daemon_started || ignore_disable) && !zygiskd::RefreshModules(ignore_disable)) {
         LOGW("rearm: daemon%s could not refresh its module snapshot", abi_name_);
     }
 
@@ -258,17 +352,26 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
     }
 
     // The mapping lasts a zygote's whole life, so it tells a bare zygote from an injected
-    // one. What it cannot tell is whether that injection reached the daemon -- and we do not
-    // inject over a mapping that is already there, hooks or no hooks.
-    bool armed_any = false, hooked_any = false, injecting_any = false;
+    // one. What it cannot tell is whether that injection installed hooks for the current
+    // daemon session -- and we do not inject over a mapping that is already there, hooks or no
+    // hooks.
+    bool armed_any = false, hooked_any = false, injecting_any = false, deferred_any = false;
     bool zygote_needs_restart = false;
     for (auto pid : zygote_pids) {
-        if (injection_in_flight(pid)) {
+        if (injection_in_flight(pid) || is_pending_injection(pid)) {
             LOGI("rearm: zygote (pid %d) has an injector of its own on it, leaving it alone", pid);
             injecting_any = true;
         } else if (!has_library_mapped(pid, "libzygisk.so")) {
-            if (attach_running(pid, "--standalone", "zygote")) {
+            if (steady_only && !is_zygote_idle(pid)) {
+                deferred_any = true;
+                continue;
+            }
+            const auto result =
+                attach_running(pid, steady_only ? "--recover" : "--standalone", "zygote");
+            if (result == AttachResult::Injected) {
                 armed_any = true;
+            } else if (result == AttachResult::Deferred) {
+                deferred_any = true;
             } else {
                 zygote_needs_restart = true;
             }
@@ -283,6 +386,7 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
 
     status_.zygote = zygote_needs_restart        ? ZygoteState::NeedsRestart
                      : (armed_any || hooked_any) ? ZygoteState::Injected
+                     : injecting_any             ? ZygoteState::Injecting
                                                  : ZygoteState::NotInjected;
     LOGI("rearm: zygote%s is %s", abi_name_, name_of(status_.zygote));
 
@@ -299,7 +403,8 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
     } else if (!armed_any) {
         LOGI("rearm: no zygote was armed here, leaving system_server (pid %d) alone",
              system_server_pid);
-    } else if (!attach_running(system_server_pid, "--system_server", "system_server")) {
+    } else if (attach_running(system_server_pid, "--system_server", "system_server") !=
+               AttachResult::Injected) {
         // The same bind as a zygote with no hooks, and the same way out: a zygote restart
         // takes system_server with it.
         needs_restart = true;
@@ -308,6 +413,7 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
     monitor_.update_status();
 
     if (needs_restart) return RearmResult::NeedsRestart;
+    if (deferred_any) return RearmResult::Deferred;
     if (armed_any) return RearmResult::Injected;
     return hooked_any || !injecting_any ? RearmResult::AlreadyHooked : RearmResult::Injecting;
 }
