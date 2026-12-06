@@ -124,7 +124,7 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
     if (!g_hook->skip_hooking_unloader) {
-        g_hook->hook_unloader();
+        if (!g_hook->hook_unloader()) return old_property_get(key, value, default_value);
         g_hook->skip_hooking_unloader = true;
         for (auto it = g_hook->plt_backup.rbegin(); it != g_hook->plt_backup.rend(); ++it) {
             const auto &[dev, inode, sym, old_func] = *it;
@@ -177,11 +177,13 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
 
 #undef DCL_HOOK_FUNC
 
-void trigger_zygote_hooks() {
+bool trigger_zygote_hooks() {
     LOGI("triggering zygote hook sequence");
-    new_strdup(kZygoteInit);
+    if (!g_hook->hook_unloader()) return false;
+    g_hook->hook_zygote_jni();
     char buf[PROP_VALUE_MAX];
     new_property_get("ro.product.cpu.abi", buf, "0");
+    return g_hook->skip_hooking_unloader;
 }
 
 // -----------------------------------------------------------------
@@ -265,7 +267,7 @@ void HookContext::register_hook(dev_t dev, ino_t inode, const char *symbol, void
 
 #define PLT_HOOK_REGISTER(DEV, INODE, NAME) PLT_HOOK_REGISTER_SYM(DEV, INODE, #NAME, NAME)
 
-void HookContext::hook_plt() {
+bool HookContext::hook_plt() {
     ino_t android_runtime_inode = 0;
     dev_t android_runtime_dev = 0;
 
@@ -282,15 +284,21 @@ void HookContext::hook_plt() {
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, strdup);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, property_get);
 
-    if (!lsplt::CommitHook(cached_map_infos)) LOGE("HookContext::hook_plt failed");
+    const bool committed = lsplt::CommitHook(cached_map_infos);
+    if (!committed) LOGE("HookContext::hook_plt failed");
 
     // Remove unhooked methods
     plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
                                     [](auto &t) { return *std::get<3>(t) == nullptr; }),
                      plt_backup.end());
+    return committed && plt_backup.size() == 4 && old_fork && old_unshare && old_strdup &&
+           old_property_get;
 }
 
-void HookContext::hook_unloader() {
+bool HookContext::hook_unloader() {
+    // A failed commit may have consumed requests or patched only some slots.
+    // Never interpret a later empty CommitHook() as proof of success.
+    if (unloader_attempted) return unloader_hooked;
     ino_t art_inode = 0;
     dev_t art_dev = 0;
 
@@ -303,10 +311,15 @@ void HookContext::hook_unloader() {
         }
     }
 
+    if (!art_inode) return false;
+    unloader_attempted = true;
     PLT_HOOK_REGISTER(art_dev, art_inode, pthread_attr_setstacksize);
     if (!lsplt::CommitHook(cached_map_infos)) {
         LOGE("HookContext::hook_unloader failed");
+        return false;
     }
+    unloader_hooked = old_pthread_attr_setstacksize != nullptr;
+    return unloader_hooked;
 }
 
 void HookContext::restore_plt_hook() {
@@ -438,9 +451,12 @@ void HookContext::restore_zygote_hook(JNIEnv *env) {
 
 // -----------------------------------------------------------------
 
-void hook_entry(void *start_addr, size_t block_size) {
+bool hook_entry(void *start_addr, size_t block_size) {
     g_hook = new HookContext(start_addr, block_size);
-    g_hook->hook_plt();
+    if (!g_hook->hook_plt()) {
+        g_hook->restore_plt_hook();
+        return false;
+    }
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
@@ -461,6 +477,7 @@ void hook_entry(void *start_addr, size_t block_size) {
             "ptracer's size %zu",
             (void *) reserved_base, start_addr, block_size);
     }
+    return true;
 }
 
 void hookJniNativeMethods(JNIEnv *env, const char *clz, JNINativeMethod *methods, int numMethods) {

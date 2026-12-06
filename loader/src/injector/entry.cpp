@@ -29,14 +29,14 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode) {
         trigger_system_server_hooks();
         break;
     case TraceMode::STANDALONE:
-        hook_entry(addr, size);
+        if (!hook_entry(addr, size)) return 0;
         send_seccomp_event_if_needed();
         // A zygote caught at its entry point runs these itself on the way up. One that
         // was already running is past that point, so drive them here.
-        trigger_zygote_hooks();
+        if (!trigger_zygote_hooks()) return 0;
         break;
     default:
-        hook_entry(addr, size);
+        if (!hook_entry(addr, size)) return 0;
         send_seccomp_event_if_needed();
         break;
     }
