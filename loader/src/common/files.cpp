@@ -2,6 +2,8 @@
 
 #include <sys/sysmacros.h>
 
+#include <cstdlib>
+
 using namespace std::string_view_literals;
 
 void file_readline(bool trim, FILE *fp, const std::function<bool(std::string_view)> &fn) {
