@@ -18,8 +18,8 @@
 //! | 1. Scans /data/adb/modules|                                 |                             |
 //! |    & creates sealed memfd |                                 |                             |
 //! |                           |                                 |                             |
-//! | 2. Listens on Unix socket |                                 |                             |
-//! |   (cp32.sock, cp64.sock)  |                                 |                             |
+//! | 2. Abstract Unix socket   |                                 |                             |
+//! | neozygisk.cp{32,64}.sock  |                                 |                             |
 //! |                           | <-[ 3.    Zygisk connects   ]-- |                             |
 //! |                           |                                 |                             |
 //! |                           | <-[ 4.  Requests module FDs ]-- |                             |

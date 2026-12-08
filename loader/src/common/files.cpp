@@ -1,8 +1,11 @@
 #include "files.hpp"
 
 #include <sys/sysmacros.h>
+#include <unistd.h>
 
 #include <cstdlib>
+
+#include "logging.hpp"
 
 using namespace std::string_view_literals;
 
@@ -28,6 +31,30 @@ void file_readline(bool trim, const char *file, const std::function<bool(std::st
 }
 void file_readline(const char *file, const std::function<bool(std::string_view)> &fn) {
     file_readline(false, file, fn);
+}
+
+bool copy_fd(int in, int out) {
+    char buf[16384];
+    ssize_t nread;
+    while ((nread = TEMP_FAILURE_RETRY(read(in, buf, sizeof(buf)))) > 0) {
+        for (ssize_t off = 0; off < nread;) {
+            auto nwrite = TEMP_FAILURE_RETRY(write(out, buf + off, nread - off));
+            if (nwrite < 0) {
+                PLOGE("write fd %d", out);
+                return false;
+            }
+            if (nwrite == 0) {
+                LOGE("write fd %d returned 0", out);
+                return false;
+            }
+            off += nwrite;
+        }
+    }
+    if (nread < 0) {
+        PLOGE("read fd %d", in);
+        return false;
+    }
+    return true;
 }
 
 sDIR make_dir(DIR *dp) {

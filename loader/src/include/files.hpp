@@ -9,6 +9,8 @@ void file_readline(bool trim, FILE *fp, const std::function<bool(std::string_vie
 void file_readline(bool trim, const char *file, const std::function<bool(std::string_view)> &fn);
 void file_readline(const char *file, const std::function<bool(std::string_view)> &fn);
 
+bool copy_fd(int in, int out);
+
 using sFILE = std::unique_ptr<FILE, decltype(&fclose)>;
 using sDIR = std::unique_ptr<DIR, decltype(&closedir)>;
 sDIR make_dir(DIR *dp);

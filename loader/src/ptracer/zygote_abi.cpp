@@ -109,11 +109,11 @@ bool ZygoteAbiManager::ensure_daemon_created(bool* started) {
             return false;
         }
         if (pid == 0) {
-            // Bind the daemon's lifetime to this monitor: a daemon whose monitor is gone
-            // is unreachable, since the next one rebinds the socket name from under it, and
-            // would hold a retired session's memfds and companion sockets for good. The
-            // signal survives execve; re-checking the parent closes the race where the
-            // monitor exits before it was armed.
+            // Bind the daemon's lifetime to this monitor: an orphan would keep the
+            // abstract socket name bound, preventing a replacement daemon from starting,
+            // and retain a retired session's memfds and companion sockets. The signal
+            // survives execve; re-checking the parent closes the race where the monitor
+            // exits before it was armed.
             prctl(PR_SET_PDEATHSIG, SIGKILL);
             if (getppid() == 1) _exit(1);
 

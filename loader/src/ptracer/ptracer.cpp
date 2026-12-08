@@ -1,3 +1,4 @@
+#include <android/dlext.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -7,12 +8,14 @@
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -20,10 +23,73 @@
 #include <vector>
 
 #include "daemon.hpp"
+#include "files.hpp"
 #include "logging.hpp"
 #include "main.hpp"
 #include "misc.hpp"
 #include "utils.hpp"
+
+// system_server cannot traverse /data/adb, so create the memfd in the tracee and write
+// the ELF through /proc/<pid>/fd. Bionic supports FD-backed dlopen since A8.
+// https://android.googlesource.com/platform/bionic/+/refs/tags/android-8.0.0_r1/libc/include/android/dlext.h#58
+static uintptr_t load_remote_library(int pid, struct user_regs_struct &regs, const char *lib_path,
+                                     const std::vector<MapInfo> &local_map,
+                                     const std::vector<MapInfo> &remote_map,
+                                     uintptr_t return_addr) {
+    auto syscall_addr = find_func_addr(local_map, remote_map, "libc.so", "syscall");
+    auto close_addr = find_func_addr(local_map, remote_map, "libc.so", "close");
+    auto dlopen_addr = find_func_addr(local_map, remote_map, "libdl.so", "android_dlopen_ext");
+    if (!syscall_addr || !close_addr || !dlopen_addr) return 0;
+
+    auto remote_name = push_string(pid, regs, "libzygisk.so");
+    if (!remote_name) return 0;
+    std::vector<long> args{SYS_memfd_create, static_cast<long>(remote_name), MFD_CLOEXEC};
+    bool returned = false;
+    const long remote_fd = static_cast<long>(remote_call(
+        pid, regs, reinterpret_cast<uintptr_t>(syscall_addr), return_addr, args, &returned));
+    if (!returned || remote_fd < 0) {
+        LOGE("remote memfd_create failed for pid %d", pid);
+        return 0;
+    }
+
+    const auto close_remote = [&] {
+        args = {remote_fd};
+        remote_call(pid, regs, reinterpret_cast<uintptr_t>(close_addr), return_addr, args);
+    };
+
+    bool copied;
+    {
+        UniqueFd source = open(lib_path, O_RDONLY | O_CLOEXEC);
+        if (source < 0) PLOGE("open %s", lib_path);
+        const std::string procfd =
+            "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(remote_fd);
+        UniqueFd target = open(procfd.c_str(), O_WRONLY | O_CLOEXEC);
+        if (target < 0) PLOGE("open %s", procfd.c_str());
+        copied = source >= 0 && target >= 0 && copy_fd(source, target);
+    }
+    if (!copied) {
+        LOGE("could not populate remote memfd for pid %d", pid);
+        close_remote();
+        return 0;
+    }
+
+    android_dlextinfo info{};
+    info.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+    info.library_fd = static_cast<int>(remote_fd);
+    regs.REG_SP -= sizeof(info);
+    align_stack(regs);
+    const auto remote_info = regs.REG_SP;
+    if (write_proc(pid, remote_info, &info, sizeof(info)) != sizeof(info)) {
+        close_remote();
+        return 0;
+    }
+
+    args = {static_cast<long>(remote_name), RTLD_NOW, static_cast<long>(remote_info)};
+    const auto handle =
+        remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlopen_addr), return_addr, args);
+    close_remote();
+    return handle;
+}
 
 /**
  * @brief Shared logic to remotely load and initialize the injector library.
@@ -44,22 +110,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     auto local_map = MapInfo::Scan();
     auto libc_return_addr = find_module_return_addr(map, "libc.so");
 
-    // Remotely call dlopen(lib_path, RTLD_NOW)
-    LOGV("executing remote call to dlopen(\"%s\")", lib_path);
-    auto dlopen_addr = find_func_addr(local_map, map, "libdl.so", "dlopen");
-    if (dlopen_addr == nullptr) {
-        LOGE("could not find address of dlopen in the target process");
-        return false;
-    }
+    auto remote_handle = load_remote_library(pid, regs, lib_path, local_map, map,
+                                             reinterpret_cast<uintptr_t>(libc_return_addr));
     std::vector<long> args;
-    auto remote_lib_path = push_string(pid, regs, lib_path);
-    args.push_back((long) remote_lib_path);
-    args.push_back((long) RTLD_NOW);
-    auto remote_handle =
-        remote_call(pid, regs, (uintptr_t) dlopen_addr, (uintptr_t) libc_return_addr, args);
 
     if (remote_handle == 0) {
-        LOGE("remote call to dlopen failed, retrieving error message with dlerror");
+        LOGE("remote library fd load failed, retrieving error message with dlerror");
 
         auto dlerror_addr = find_func_addr(local_map, map, "libdl.so", "dlerror");
         if (dlerror_addr == nullptr) {
@@ -99,11 +155,11 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         err.resize(dlerror_len + 1, 0);
         read_proc(pid, (uintptr_t) dlerror_str_addr, err.data(), dlerror_len);
 
-        LOGE("dlopen error: %s", err.c_str());
+        LOGE("android_dlopen_ext error: %s", err.c_str());
         return false;
     }
 
-    LOGI("successfully loaded library via remote dlopen, handle: 0x%" PRIxPTR, remote_handle);
+    LOGI("successfully loaded library via remote memfd, handle: 0x%" PRIxPTR, remote_handle);
 
     // Remotely call dlsym(handle, "entry")
     LOGV("executing remote call to dlsym to find the 'entry' symbol");
@@ -425,62 +481,6 @@ static bool wait_for_process(int pid, int *status) {
         return false;
     }
     return true;
-}
-
-/**
- * @brief Copies the library to a world-readable temporary file to bypass DAC restrictions.
- *
- * Kept for debugging: when the work directory is somewhere the target cannot read, point
- * perform_injection() at this instead of the packaged library to find out whether a failed
- * injection is a permission problem or something else. It is deliberately not wired into
- * the normal path -- it only relocates the library, while the control socket stays where it
- * is, so it cannot on its own make an unreachable work directory usable.
- *
- * @param src_path The original path (e.g., /data/system/neozygisk/lib64/libzygisk.so)
- * @return The path to the temporary file, or an empty string on failure.
- */
-[[maybe_unused]] static std::string copy_to_temp(const std::string &src_path) {
-    char tmp_path[] = "/data/local/tmp/zygisk_XXXXXX.so";
-
-    // mkstemps securely creates the file with a random 6-character string replacing XXXXXX.
-    // The '3' tells it to preserve the ".so" suffix.
-    int fd_out = mkstemps(tmp_path, 3);
-    if (fd_out < 0) {
-        PLOGE("failed to create temporary file in /data/local/tmp");
-        return "";
-    }
-
-    int fd_in = open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_in < 0) {
-        PLOGE("failed to open source library: %s", src_path.c_str());
-        close(fd_out);
-        unlink(tmp_path);
-        return "";
-    }
-
-    // Copy contents
-    char buf[4096];
-    ssize_t bytes_read;
-    while ((bytes_read = read(fd_in, buf, sizeof(buf))) > 0) {
-        if (write(fd_out, buf, bytes_read) != bytes_read) {
-            PLOGE("failed to write to temporary library");
-            close(fd_in);
-            close(fd_out);
-            unlink(tmp_path);
-            return "";
-        }
-    }
-
-    close(fd_in);
-    close(fd_out);
-
-    // Make the file world-readable (and executable) so UID 1000 (system_server) can load it.
-    if (chmod(tmp_path, 0755) != 0) {
-        PLOGE("failed to chmod temporary library %s", tmp_path);
-    }
-
-    LOGV("created temporary library copy at: %s", tmp_path);
-    return std::string(tmp_path);
 }
 
 /**

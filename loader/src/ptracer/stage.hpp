@@ -16,7 +16,7 @@ enum class Stage {
 struct StageOptions {
     /// Load modules that are marked disabled, and run their boot scripts.
     bool ignore_disable = false;
-    /// Set SELinux permissive when the loaded policy is missing our rules.
+    /// Explicitly set SELinux permissive for late-load debugging.
     bool permissive = false;
     /// Undo an arm instead of performing it.
     bool stop = false;
