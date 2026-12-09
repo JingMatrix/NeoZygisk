@@ -18,11 +18,12 @@ use log::{debug, error, info, trace, warn};
 use passfd::FdPassingExt;
 use std::fs;
 use std::io::Error;
+use std::os::android::net::SocketAddrExt;
 use std::os::fd::AsRawFd;
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::{
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::net::{SocketAddr, UnixListener, UnixStream},
     path::Path,
     process::{Child, Command},
     sync::atomic::{AtomicBool, Ordering},
@@ -115,10 +116,9 @@ impl AppContext {
     }
 }
 
-// Global paths, initialized once at startup.
-static TMP_PATH: OnceLock<String> = OnceLock::new();
+// Controller path initialized once at startup; the daemon socket name is fixed by ABI.
 static CONTROLLER_SOCKET: OnceLock<String> = OnceLock::new();
-static DAEMON_SOCKET_PATH: OnceLock<String> = OnceLock::new();
+const DAEMON_SOCKET_NAME: &str = lp_select!("neozygisk.cp32.sock", "neozygisk.cp64.sock");
 
 /// The main function for the zygiskd daemon.
 pub fn main(tmp_path: Option<&str>) -> Result<()> {
@@ -141,9 +141,12 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
         mount_manager,
         pending_companions: Mutex::new(Vec::new()),
     });
-    let listener = create_daemon_socket()?;
+    // An abstract socket lets zygote and system_server connect without traversing /data/adb.
+    utils::set_socket_create_context("u:r:zygote:s0")?;
+    let addr = SocketAddr::from_abstract_name(DAEMON_SOCKET_NAME.as_bytes())?;
+    let listener = UnixListener::bind_addr(&addr)?;
 
-    info!("Daemon listening on {}", DAEMON_SOCKET_PATH.get().unwrap());
+    info!("Daemon listening on {}", DAEMON_SOCKET_NAME);
 
     // Main event loop: accept and handle incoming connections.
     for stream in listener.incoming() {
@@ -304,17 +307,8 @@ fn initialize_globals(tmp_path: Option<&str>) -> Result<()> {
         // Escape hatch for manual invocation without `--workdir`.
         None => std::env::var("TMP_PATH").context("TMP_PATH environment variable not set")?,
     };
-    TMP_PATH.set(tmp_path).unwrap();
-
     CONTROLLER_SOCKET
-        .set(format!("{}/init_monitor", TMP_PATH.get().unwrap()))
-        .unwrap();
-    DAEMON_SOCKET_PATH
-        .set(format!(
-            "{}/{}",
-            TMP_PATH.get().unwrap(),
-            lp_select!("cp32.sock", "cp64.sock")
-        ))
+        .set(format!("{tmp_path}/init_monitor"))
         .unwrap();
     Ok(())
 }
@@ -444,13 +438,6 @@ fn create_library_fd(so_path: &Path) -> Result<OwnedFd> {
     }
 
     Ok(OwnedFd::from(memfd.into_file()))
-}
-
-/// Creates and binds the main daemon Unix socket.
-fn create_daemon_socket() -> Result<UnixListener> {
-    utils::set_socket_create_context("u:r:zygote:s0")?;
-    let listener = utils::unix_listener_from_path(DAEMON_SOCKET_PATH.get().unwrap())?;
-    Ok(listener)
 }
 
 /// Spawns a companion process for a module: this binary re-executed as

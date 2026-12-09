@@ -245,8 +245,7 @@ static void print_usage(const char *tool_name) {
             "stage options, all of them late-load only except where noted:\n"
             "  -i, --ignore-disable         also load modules marked disabled, and run their\n"
             "                               boot scripts (any stage)\n"
-            "  -p, --permissive             set SELinux permissive when the loaded policy is\n"
-            "                               missing our rules\n"
+            "  -p, --permissive             explicitly set SELinux permissive for late-load\n"
             "  -s, --stop                   undo an arm: stop the monitor, and restart zygote\n"
             "                               if it still carries our library\n",
             ZKSU_VERSION, tool_name);

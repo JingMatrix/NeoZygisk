@@ -8,15 +8,11 @@
 //! - A trait (`UnixStreamExt`) for simplified socket communication.
 
 use anyhow::Result;
-use rustix::net::{
-    AddressFamily, SendFlags, SocketAddrUnix, SocketType, bind, connect, listen, sendto, socket,
-};
+use rustix::net::{AddressFamily, SendFlags, SocketAddrUnix, SocketType, connect, sendto, socket};
 use rustix::thread as rustix_thread;
 use std::ffi::{CString, c_char};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{PermissionsExt, chown};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Command;
+use std::os::unix::net::UnixStream;
 use std::{
     fs,
     io::{Read, Write},
@@ -152,27 +148,6 @@ impl UnixStreamExt for UnixStream {
         self.write_all(value.as_bytes())?;
         Ok(())
     }
-}
-
-/// Creates a `UnixListener` bound to a given path, with the label and mode its peers need.
-pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
-    let _ = fs::remove_file(path);
-    let addr = SocketAddrUnix::new(path)?;
-    let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
-    bind(&socket, &addr)?;
-    listen(&socket, 10)?; // Backlog of 10
-    // Label the socket so the zygote domain may connect on enforcing-SELinux devices.
-    Command::new("chcon")
-        .arg("u:object_r:zygisk_file:s0")
-        .arg(path)
-        .status()?;
-    // As far as DAC has to open: a late-injected system_server connects as system without
-    // capabilities, while zygote and the monitor are root and override DAC anyway. Matches
-    // the SO_PEERCRED check in `handle_connection`, which admits only root and system.
-    const AID_SYSTEM: u32 = 1000;
-    chown(path, None, Some(AID_SYSTEM))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
-    Ok(UnixListener::from(socket))
 }
 
 /// Sends a datagram packet to a Unix socket path.

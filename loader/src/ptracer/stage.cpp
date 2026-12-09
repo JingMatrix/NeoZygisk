@@ -6,17 +6,18 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
 #include "daemon.hpp"
+#include "files.hpp"
 #include "logging.hpp"
 #include "main.hpp"
 #include "utils.hpp"
@@ -196,11 +197,7 @@
 
 namespace {
 
-constexpr uid_t AID_SYSTEM = 1000;
-constexpr const char *kFileContext = "u:object_r:system_file:s0";
-constexpr const char *kSocketContext = "u:object_r:zygisk_file:s0";
 constexpr const char *kEnforcePath = "/sys/fs/selinux/enforce";
-constexpr const char *kContextPath = "/sys/fs/selinux/context";
 
 // The stage every line is tagged with: a late load runs three of them in turn.
 const char *g_stage = "stage";
@@ -277,16 +274,6 @@ bool selinux_enforcing() {
     return read_ok && value == '1';
 }
 
-/// The kernel resolves the context against the loaded policy. Without a trailing newline:
-/// it counts as part of the string and invalidates even a good context.
-bool selinux_knows(const char *context) {
-    int fd = open(kContextPath, O_WRONLY | O_CLOEXEC);
-    if (fd == -1) return false;
-    bool written = write(fd, context, strlen(context)) >= 0;
-    close(fd);
-    return written;
-}
-
 bool set_permissive() {
     int fd = open(kEnforcePath, O_WRONLY | O_CLOEXEC);
     if (fd == -1) return false;
@@ -295,99 +282,43 @@ bool set_permissive() {
     return written;
 }
 
-/// Only our sepolicy.rule defines zygisk_file, and no framework loads it. The socket is
-/// then unlabeled and zygote's write denied, so the heartbeat fails and the injector loads
-/// nothing. Returns whether arming is worth attempting at all.
-bool check_selinux(bool permissive) {
-    if (!selinux_enforcing()) return true;
-
-    // Writing the node needs `security check_context`, which not every su domain holds, so
-    // prove the probe works against a type every policy defines before trusting a no.
-    if (!selinux_knows(kFileContext)) return true;
-    if (selinux_knows(kSocketContext)) return true;
-
-    WARN("the loaded policy has no zygisk_file type: sepolicy.rule was never applied");
-    if (permissive) {
-        if (set_permissive()) {
-            WARN("SELinux set permissive, which lasts until the next reboot");
-            return true;
-        }
-        ERR("cannot write %s, SELinux stays enforcing", kEnforcePath);
-    }
-
-    // Arming would map the library into a zygote whose heartbeat this policy denies, and a
-    // zygote carrying it unhooked is skipped by every later rearm until it restarts.
-    ERR("zygote cannot reach the daemon under this policy, so nothing was armed");
-    if (!permissive) WARN("pass --permissive to have this stage set SELinux permissive instead");
-    return false;
-}
-
 // --- The work directory -------------------------------------------------------------------
 
-bool set_sys_perm(const std::string &path, mode_t mode) {
+bool set_work_perm(const std::string &path, mode_t mode) {
     if (chmod(path.c_str(), mode) == -1) {
         PLOGE("chmod %s", path.c_str());
         return false;
     }
-    if (lsetxattr(path.c_str(), "security.selinux", kFileContext, strlen(kFileContext) + 1, 0) ==
-        -1) {
-        PLOGE("label %s", path.c_str());
-        return false;
-    }
-    if (chown(path.c_str(), AID_SYSTEM, AID_SYSTEM) == -1) {
+    if (chown(path.c_str(), 0, 0) == -1) {
         PLOGE("chown %s", path.c_str());
         return false;
     }
     return true;
 }
 
-/// Traversable by uid 1000 and nobody else: a late-injected system_server opens the library
-/// and the socket as itself, which no SELinux setting relaxes, while root overrides DAC
-/// anyway.
-bool make_sys_dir(const std::string &path) {
-    if (mkdir(path.c_str(), 0550) == -1 && errno != EEXIST) {
+// Only the tracer and daemon read staged files. Injected processes receive an ELF fd.
+bool make_work_dir(const std::string &path) {
+    if (mkdir(path.c_str(), 0700) == -1 && errno != EEXIST) {
         PLOGE("mkdir %s", path.c_str());
         return false;
     }
-    return set_sys_perm(path, 0550);
+    return set_work_perm(path, 0700);
 }
 
 bool copy_file(const std::string &src, const std::string &dst) {
-    int in = open(src.c_str(), O_RDONLY | O_CLOEXEC);
+    UniqueFd in = open(src.c_str(), O_RDONLY | O_CLOEXEC);
     if (in == -1) {
         PLOGE("open %s", src.c_str());
         return false;
     }
-    int out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    UniqueFd out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out == -1) {
         PLOGE("create %s", dst.c_str());
-        close(in);
         return false;
     }
-
-    char buf[1 << 16];
-    ssize_t nread;
-    bool ok = true;
-    while ((nread = read(in, buf, sizeof(buf))) > 0) {
-        for (ssize_t off = 0; off < nread;) {
-            auto nwrite = write(out, buf + off, nread - off);
-            if (nwrite <= 0) {
-                PLOGE("write %s", dst.c_str());
-                ok = false;
-                break;
-            }
-            off += nwrite;
-        }
-        if (!ok) break;
-    }
-    if (nread < 0) {
-        PLOGE("read %s", src.c_str());
-        ok = false;
-    }
-
-    close(in);
-    close(out);
-    return ok;
+    if (copy_fd(in, out)) return true;
+    ERR("cannot copy %s to %s", src.c_str(), dst.c_str());
+    return false;
 }
 
 /// Renaming over the old file publishes the new inode and leaves a running process on the
@@ -397,10 +328,10 @@ bool install_lib(const std::string &src, const std::string &dst) {
     if (!exists(src)) return true;
 
     auto slash = dst.rfind('/');
-    if (slash == std::string::npos || !make_sys_dir(dst.substr(0, slash))) return false;
+    if (slash == std::string::npos || !make_work_dir(dst.substr(0, slash))) return false;
 
     std::string staged = dst + ".new";
-    if (!copy_file(src, staged) || !set_sys_perm(staged, 0644)) return false;
+    if (!copy_file(src, staged) || !set_work_perm(staged, 0600)) return false;
     if (rename(staged.c_str(), dst.c_str()) == -1) {
         PLOGE("rename %s", dst.c_str());
         return false;
@@ -410,11 +341,19 @@ bool install_lib(const std::string &src, const std::string &dst) {
 
 bool stage_work_directory() {
     const std::string &work = zygiskd::GetTmpPath();
-    if (!make_sys_dir(work)) return false;
+    if (!make_work_dir(work)) return false;
 
     const std::string &module = get_module_dir();
     bool ok = install_lib(module + "/lib64/libzygisk.so", work + "/lib64/libzygisk.so");
-    return install_lib(module + "/lib/libzygisk.so", work + "/lib/libzygisk.so") && ok;
+    if (!install_lib(module + "/lib/libzygisk.so", work + "/lib/libzygisk.so") || !ok) return false;
+
+    // Leave the old work directory alone while a monitor may still own it.
+    if (get_tracer_pid(1) == 0) {
+        std::error_code ec;
+        std::filesystem::remove_all("/data/system/neozygisk", ec);
+        if (ec) WARN("cannot remove the old work directory: %s", ec.message().c_str());
+    }
+    return true;
 }
 
 // --- Actions ------------------------------------------------------------------------------
@@ -559,8 +498,7 @@ void fan_out(const char *script, bool async, bool ignore_disable) {
 
 // --- The stages ---------------------------------------------------------------------------
 
-/// Puts the injector where zygote can read it and starts the monitor, which seizes init and
-/// catches every zygote it forks from then on.
+/// Stages the injector and starts the monitor, which catches each zygote forked by init.
 bool install() { return stage_work_directory() && start_monitor(); }
 
 /// Waits for a monitor to own the control socket. The monitor initialises its ptrace handler
@@ -687,7 +625,13 @@ int disarm() {
 int late_load(const StageOptions &options) {
     if (options.stop) return disarm();
 
-    if (!check_selinux(options.permissive)) return EXIT_FAILURE;
+    if (options.permissive && selinux_enforcing()) {
+        if (!set_permissive()) {
+            ERR("cannot write %s, SELinux stays enforcing", kEnforcePath);
+            return EXIT_FAILURE;
+        }
+        WARN("SELinux set permissive, which lasts until the next reboot");
+    }
     if (module_disabled()) {
         WARN("NeoZygisk is marked disabled, arming it anyway because this stage was run");
     }

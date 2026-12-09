@@ -12,7 +12,7 @@
 #define LP_SELECT(lp32, lp64) lp32
 #endif
 
-constexpr auto kCPSocketName = "/" LP_SELECT("cp32", "cp64") ".sock";
+constexpr auto kCPSocketName = "neozygisk." LP_SELECT("cp32", "cp64") ".sock";
 
 // The zygote this build injects. A device gets one ABI's tracer and injector, the 64-bit
 // ones wherever they run at all, so this is the only zygote it can attach.

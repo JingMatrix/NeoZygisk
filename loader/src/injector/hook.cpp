@@ -444,11 +444,12 @@ void hook_entry(void *start_addr, size_t block_size) {
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
-    clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true, &reserved_base, &reserved_size);
+    clean_linker_trace("libzygisk.so", 1, 0, true, &reserved_base, &reserved_size);
 
-    // The ptracer sums only path-matched mappings, missing the anonymous .bss zeromap at
-    // the top of the reservation. soinfo::size is the real figure; trust it only when the
-    // base agrees, so a mismatch keeps the old behaviour.
+    // The ptracer misses anonymous .bss mappings; Bionic's soinfo stores the full ELF
+    // load size. Only use it when the load base matches the ptracer's result.
+    // https://android.googlesource.com/platform/bionic/+/refs/tags/android-8.0.0_r1/linker/linker.cpp#639
+    // https://android.googlesource.com/platform/bionic/+/refs/tags/android-12.0.0_r34/linker/linker.cpp#600
     if (reserved_base == reinterpret_cast<uintptr_t>(start_addr) && reserved_size > block_size) {
         LOGV(
             "linker reserved %zu bytes for us, %zu more than the ptracer measured; unmapping "

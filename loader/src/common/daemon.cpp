@@ -4,6 +4,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cstddef>
+#include <cstring>
+
 #include "logging.hpp"
 #include "socket_utils.hpp"
 
@@ -20,9 +23,11 @@ int Connect(uint8_t retry) {
         .sun_family = AF_UNIX,
         .sun_path = {0},
     };
-    auto socket_path = GetTmpPath() + kCPSocketName;
-    strcpy(addr.sun_path, socket_path.c_str());
-    socklen_t socklen = sizeof(addr);
+    // Abstract sockets use a leading NUL and an exact length, without a filesystem path.
+    // https://android.googlesource.com/platform/system/core/+/refs/tags/android-12.0.0_r34/libcutils/socket_local_client_unix.cpp#52
+    const size_t name_len = strlen(kCPSocketName);
+    memcpy(addr.sun_path + 1, kCPSocketName, name_len);
+    socklen_t socklen = offsetof(sockaddr_un, sun_path) + 1 + name_len;
 
     while (retry--) {
         int r = connect(fd, reinterpret_cast<struct sockaddr *>(&addr), socklen);
