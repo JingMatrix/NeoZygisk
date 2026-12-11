@@ -215,6 +215,12 @@ fas_grapheneos_17 = ForkAndSpec('grapheneos_17', [Anon(jlongArray), uid, gid, gi
     app_data_dir, is_top_app, Anon(jboolean), pkg_data_info_list, whitelisted_data_info_list,
     mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
 
+# GrapheneOS 17 QPR2 combines the leading extraLongArgs with Android 17 QPR2 cgroup_uid.
+fas_grapheneos_17_qpr2 = ForkAndSpec('grapheneos_17_qpr2', [Anon(jlongArray), uid, cgroup_uid, gid,
+    gids, runtime_flags, rlimits, mount_external, se_info, nice_name, fds_to_close, fds_to_ignore,
+    is_child_zygote, instruction_set, app_data_dir, is_top_app, Anon(jboolean), pkg_data_info_list,
+    whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
+
 spec_q = SpecApp('q', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
     nice_name, is_child_zygote, instruction_set, app_data_dir])
 
@@ -246,6 +252,12 @@ spec_grapheneos_17 = SpecApp('grapheneos_17', [Anon(jlongArray), uid, gid, gids,
     mount_external, se_info, nice_name, is_child_zygote, instruction_set, app_data_dir, is_top_app,
     pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
 
+# GrapheneOS 17 QPR2 also inserts cgroup_uid after uid in the USAP specialization path.
+spec_grapheneos_17_qpr2 = SpecApp('grapheneos_17_qpr2', [Anon(jlongArray), uid, cgroup_uid, gid,
+    gids, runtime_flags, rlimits, mount_external, se_info, nice_name, is_child_zygote,
+    instruction_set, app_data_dir, is_top_app, pkg_data_info_list, whitelisted_data_info_list,
+    mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
+
 server_l = ForkServer('l', [uid, gid, gids, runtime_flags, rlimits,
     permitted_capabilities, effective_capabilities])
 
@@ -275,8 +287,8 @@ with open('jni_hooks.hpp', 'w') as f:
 
     f.write(gen_jni_def('zygote', [
         fas_l, fas_o, fas_p, fas_q_alt, fas_r, fas_u, fas_c, fas_c_qpr2, fas_samsung_m,
-        fas_samsung_n, fas_samsung_o, fas_samsung_p, fas_grapheneos_u, fas_grapheneos_17, spec_q,
+        fas_samsung_n, fas_samsung_o, fas_samsung_p, fas_grapheneos_u, fas_grapheneos_17, fas_grapheneos_17_qpr2, spec_q,
         spec_q_alt, spec_r, spec_u, spec_c_qpr2, spec_samsung_q, spec_grapheneos_u,
-        spec_grapheneos_17, server_l, server_samsung_q]))
+        spec_grapheneos_17, spec_grapheneos_17_qpr2, server_l, server_samsung_q]))
 
     f.write('\n')
