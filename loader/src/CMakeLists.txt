@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_definitions(-DZKSU_VERSION=\"${ZKSU_VERSION}\")
+add_definitions(-DWORK_DIRECTORY=\"${WORK_DIRECTORY}\")
 
 aux_source_directory(common COMMON_SRC_LIST)
 add_library(common STATIC ${COMMON_SRC_LIST})
