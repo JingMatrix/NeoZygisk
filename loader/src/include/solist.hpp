@@ -123,6 +123,7 @@ bool initialize();
 bool findHeuristicOffsets(std::string linker_name, SoInfoWrapper *vdso);
 bool dropSoPath(const char *target_pathn, bool unload, uintptr_t *out_base = nullptr,
                 size_t *out_size = nullptr);
+bool clear_cfi_shadow_range(uintptr_t base, size_t size);
 
 void dumpSoPath(const char *needle, const char *when);
 void resetCounters(size_t load, size_t unload);

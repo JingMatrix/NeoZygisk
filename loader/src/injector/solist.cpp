@@ -1,7 +1,12 @@
 #include "solist.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
+
+#include <lsplt.hpp>
 
 #include "logging.hpp"
 
@@ -227,6 +232,79 @@ bool dropSoPath(const char *target_path, bool unload, uintptr_t *out_base, size_
         path_found = true;
     }
     return path_found;
+}
+
+bool clear_cfi_shadow_range(uintptr_t base, size_t size) {
+    constexpr uintptr_t kGranuleBits = 18;
+    if (base == 0 || size == 0 || size > UINTPTR_MAX - base) return false;
+    const auto maps = lsplt::MapInfo::Scan();
+    uintptr_t shadow_base = UINTPTR_MAX;
+    uintptr_t shadow_end = 0;
+    for (const auto &map : maps) {
+        if (map.path != "[anon:cfi shadow]") continue;
+        if (map.start < shadow_base) shadow_base = map.start;
+        if (map.end > shadow_end) shadow_end = map.end;
+    }
+    if (shadow_base == UINTPTR_MAX || shadow_end <= shadow_base) {
+        LOGW("CFI shadow mapping not found");
+        return false;
+    }
+    const uintptr_t end = base + size;
+    const uint64_t first = static_cast<uint64_t>(base) >> kGranuleBits;
+    const uint64_t last = static_cast<uint64_t>(end - 1) >> kGranuleBits;
+    if (last < first) return false;
+    const size_t bytes = static_cast<size_t>(last - first + 1) * sizeof(uint16_t);
+    const uintptr_t offset = static_cast<uintptr_t>(first) << 1;
+    if (offset > shadow_end - shadow_base || bytes > (shadow_end - shadow_base) - offset) {
+        LOGW("CFI shadow offset 0x%zx is outside the mapping", (size_t) offset);
+        return false;
+    }
+    const uintptr_t shadow = shadow_base + offset;
+    const uintptr_t shadow_bytes_end = shadow + bytes;
+    if (shadow_bytes_end < shadow) return false;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return false;
+    const uintptr_t page_mask = static_cast<uintptr_t>(page_size) - 1;
+    uintptr_t cursor = shadow;
+    bool ok = true;
+    while (cursor < shadow_bytes_end) {
+        const uintptr_t page = cursor & ~page_mask;
+        const uintptr_t next_page = page + static_cast<uintptr_t>(page_size);
+        if (next_page <= page) {
+            ok = false;
+            break;
+        }
+        const uintptr_t page_limit = std::min(shadow_bytes_end, next_page);
+        const lsplt::MapInfo *mapping = nullptr;
+        for (const auto &map : maps) {
+            if (map.path == "[anon:cfi shadow]" && map.start <= page && map.end >= next_page) {
+                mapping = &map;
+                break;
+            }
+        }
+        if (mapping == nullptr) {
+            LOGW("CFI shadow page %p is not covered by a named shadow mapping", (void *) page);
+            ok = false;
+            break;
+        }
+        const int old_perms = mapping->perms;
+        if (mprotect(reinterpret_cast<void *>(page), static_cast<size_t>(page_size),
+                     old_perms | PROT_READ | PROT_WRITE) != 0) {
+            PLOGE("mprotect CFI shadow page %p writable", (void *) page);
+            ok = false;
+            break;
+        }
+        for (uintptr_t addr = cursor; addr < page_limit; addr += sizeof(uint16_t)) {
+            __atomic_store_n(reinterpret_cast<uint16_t *>(addr), 0, __ATOMIC_RELEASE);
+        }
+        if (mprotect(reinterpret_cast<void *>(page), static_cast<size_t>(page_size), old_perms) != 0) {
+            PLOGE("restore CFI shadow page %p protection", (void *) page);
+            ok = false;
+            break;
+        }
+        cursor = page_limit;
+    }
+    return ok;
 }
 
 void resetCounters(size_t load, size_t unload) {
