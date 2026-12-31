@@ -1,9 +1,64 @@
 #include "solist.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 #include "logging.hpp"
+
+namespace {
+// Android's CFI shadow is a 2 GiB sparse array of uint16_t values; each entry
+// describes a 256 KiB (1 << 18) aligned address granule. NeoZygisk hides
+// injected modules by zeroing soinfo->size before soinfo_unload(), which makes
+// linker's CFIShadowWriter::BeforeUnload() return early and leaves 0x0001
+// (kUncheckedShadow) residues. Clear the matching shadow slots explicitly.
+uintptr_t find_cfi_shadow_base() {
+    FILE *fp = fopen("/proc/self/maps", "re");
+    if (fp == nullptr) return 0;
+    char line[512];
+    uintptr_t min_base = UINTPTR_MAX;
+    while (fgets(line, sizeof(line), fp) != nullptr) {
+        if (strstr(line, "[anon:cfi shadow]") == nullptr) continue;
+        char *dash = strchr(line, '-');
+        if (dash == nullptr) continue;
+        *dash = '\0';
+        char *end = nullptr;
+        uintptr_t start = static_cast<uintptr_t>(strtoull(line, &end, 16));
+        if (end != line && start < min_base) min_base = start;
+    }
+    fclose(fp);
+    return min_base == UINTPTR_MAX ? 0 : min_base;
+}
+
+void clear_cfi_shadow_range(uintptr_t base, size_t size) {
+    constexpr uintptr_t kGranuleBits = 18;
+    if (base == 0 || size == 0 || size > UINTPTR_MAX - base) return;
+    const uintptr_t shadow_base = find_cfi_shadow_base();
+    if (shadow_base == 0) return;
+    const uintptr_t end = base + size;
+    const uint64_t first = static_cast<uint64_t>(base) >> kGranuleBits;
+    const uint64_t last = static_cast<uint64_t>(end - 1) >> kGranuleBits;
+    if (last < first) return;
+    const size_t bytes = static_cast<size_t>(last - first + 1) * sizeof(uint16_t);
+    const uintptr_t shadow = shadow_base + (static_cast<uintptr_t>(first) << 1);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return;
+    const uintptr_t page_mask = static_cast<uintptr_t>(page_size) - 1;
+    const uintptr_t page_start = shadow & ~page_mask;
+    const uintptr_t page_end = (shadow + bytes + page_mask) & ~page_mask;
+    if (mprotect(reinterpret_cast<void *>(page_start), page_end - page_start,
+                 PROT_READ | PROT_WRITE) != 0) {
+        return;
+    }
+    memset(reinterpret_cast<void *>(shadow), 0, bytes);
+    mprotect(reinterpret_cast<void *>(page_start), page_end - page_start, PROT_READ);
+}
+}  // namespace
 
 namespace Linker {
 
@@ -215,6 +270,7 @@ bool dropSoPath(const char *target_path, bool unload, uintptr_t *out_base, size_
              (void *) target, target->getPath(), size, target->getConstructorCalled());
         if (out_base != nullptr && *out_base == 0) *out_base = target->getBase();
         if (out_size != nullptr && *out_size == 0) *out_size = size;
+        clear_cfi_shadow_range(target->getBase(), size);
         target->setSize(0);
         if (unload) {
             target->setConstructorCalled(false);
