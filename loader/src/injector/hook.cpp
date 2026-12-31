@@ -14,6 +14,7 @@
 #include "android_util.hpp"
 #include "daemon.hpp"
 #include "module.hpp"
+#include "solist.hpp"
 #include "zygisk.hpp"
 
 using namespace std;
@@ -163,6 +164,9 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
             }
 
             delete g_hook;
+            if (!Linker::clear_cfi_shadow_range(reinterpret_cast<uintptr_t>(start_addr), block_size)) {
+                LOGW("failed to clear CFI shadow before unmapping libzygisk.so at %p", start_addr);
+            }
             // Because both `pthread_attr_setstacksize` and `munmap` have the same function
             // signature, we can use `musttail` to let the compiler reuse our stack frame and thus
             // `munmap` will directly return to the caller of `pthread_attr_setstacksize`.
